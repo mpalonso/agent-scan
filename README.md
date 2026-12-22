@@ -92,6 +92,38 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
 | `CI-*` | Workflows that run Claude or opencode: who can trigger them, token permissions, secrets, fork code, injection |
 
+## Mapping to NIST SP 800-53
+
+Each finding lists the related controls of NIST SP 800-53 Rev. 5 (release 5.2.0). They appear in every report format, and as tags in SARIF.
+
+| Control | Name | Rules |
+|---|---|---|
+| AC-3 | Access Enforcement | `DAT-001`, `CI-001`, `CI-002`, `CI-003` |
+| AC-4 | Information Flow Enforcement | `EXF-001`, `EXF-002`, `EXF-003`, `PER-003`, `MCP-001` |
+| AC-6 | Least Privilege | `PER-001`, `PER-004`, `PER-005`, `PER-006`, `PER-007`, `PER-008`, `SBX-001`, `DAT-001`, `CI-001`, `CI-002`, `CI-004`, `CI-005`, `CI-006` |
+| AC-21 | Information Sharing | `EXF-005` |
+| AC-22 | Publicly Accessible Content | `EXF-005`, `CI-008` |
+| CA-3 | Information Exchange | `MCP-003` |
+| CM-3 | Configuration Change Control | `PLG-001` |
+| CM-6 | Configuration Settings | `PER-005` |
+| CM-7 | Least Functionality | `PER-001`, `MCP-005` |
+| CM-7(5) | Least Functionality: Authorized Software, Allow-by-exception | `PER-002`, `MCP-006`, `PLG-001` |
+| CM-11 | User-installed Software | `MCP-006` |
+| IA-5 | Authenticator Management | `CI-006` |
+| IA-5(7) | Authenticator Management: No Embedded Unencrypted Static Authenticators | `SEC-001` |
+| SA-9 | External System Services | `EXF-003`, `MCP-001`, `MCP-003`, `INS-005` |
+| SC-7 | Boundary Protection | `EXF-002` |
+| SC-7(5) | Boundary Protection: Deny by Default, Allow by Exception | `PER-002`, `PER-003` |
+| SC-7(10) | Boundary Protection: Prevent Exfiltration | `EXF-001`, `INS-002`, `INS-003` |
+| SC-8 | Transmission Confidentiality and Integrity | `EXF-004`, `MCP-002` |
+| SC-18 | Mobile Code | `EXE-001`, `CI-004` |
+| SC-39 | Process Isolation | `SBX-001` |
+| SI-7 | Software, Firmware, and Information Integrity | `EXE-001`, `MCP-004`, `PLG-002`, `INS-005`, `CI-007` |
+| SI-10 | Information Input Validation | `INS-001`, `INS-003`, `INS-004`, `CI-009` |
+| SR-3 | Supply Chain Controls and Processes | `MCP-004`, `PLG-002`, `CI-007` |
+
+This mapping is our own interpretation, meant to help you relate findings to your controls. NIST has not reviewed or endorsed it. A finding does not prove that a control fails, and a clean report does not prove compliance. The rules themselves are not derived from NIST.
+
 ## Exceptions
 
 `--ignore RULE` or `--ignore RULE:FILE` skips a finding, and `--exclude PATH` skips a folder. You set them when you call the scanner. There is no exceptions file in the analyzed repository, because whoever opens a pull request could change it to hide a risk.

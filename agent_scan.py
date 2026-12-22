@@ -24,7 +24,7 @@ try:
 except ImportError:  # workflows will be reported as not analyzed
     yaml = None
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -34,6 +34,54 @@ FREE, REVIEWED, ASKS, BLOCKED = "ALLOWED", "REVIEWED", "ASKS", "BLOCKED"
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "vendor", "dist", "build", "target",
              "__pycache__", ".tox", ".mypy_cache", ".terraform", ".next", "Pods"}
+
+
+# ---------------------------------------------------------------- NIST mapping
+
+# Related controls in NIST SP 800-53 Rev. 5, release 5.2.0. The mapping is this project's own
+# interpretation: a finding, or the lack of one, says nothing about compliance.
+NIST_CATALOG = "NIST SP 800-53 Rev. 5"
+NIST = {
+    "EXF-001": ("AC-4", "SC-7(10)"),
+    "EXF-002": ("AC-4", "SC-7"),
+    "EXF-003": ("AC-4", "SA-9"),
+    "EXF-004": ("SC-8",),
+    "EXF-005": ("AC-21", "AC-22"),
+    "EXE-001": ("SC-18", "SI-7"),
+    "PER-001": ("AC-6", "CM-7"),
+    "PER-002": ("CM-7(5)", "SC-7(5)"),
+    "PER-003": ("AC-4", "SC-7(5)"),
+    "PER-004": ("AC-6",),
+    "PER-005": ("AC-6", "CM-6"),
+    "PER-006": ("AC-6",),
+    "PER-007": ("AC-6",),
+    "PER-008": ("AC-6",),
+    "SBX-001": ("AC-6", "SC-39"),
+    "DAT-001": ("AC-3", "AC-6"),
+    "SEC-001": ("IA-5(7)",),
+    "MCP-001": ("AC-4", "SA-9"),
+    "MCP-002": ("SC-8",),
+    "MCP-003": ("CA-3", "SA-9"),
+    "MCP-004": ("SI-7", "SR-3"),
+    "MCP-005": ("CM-7",),
+    "MCP-006": ("CM-7(5)", "CM-11"),
+    "PLG-001": ("CM-3", "CM-7(5)"),
+    "PLG-002": ("SI-7", "SR-3"),
+    "INS-001": ("SI-10",),
+    "INS-002": ("SC-7(10)",),
+    "INS-003": ("SC-7(10)", "SI-10"),
+    "INS-004": ("SI-10",),
+    "INS-005": ("SA-9", "SI-7"),
+    "CI-001": ("AC-3", "AC-6"),
+    "CI-002": ("AC-3", "AC-6"),
+    "CI-003": ("AC-3",),
+    "CI-004": ("AC-6", "SC-18"),
+    "CI-005": ("AC-6",),
+    "CI-006": ("AC-6", "IA-5"),
+    "CI-007": ("SI-7", "SR-3"),
+    "CI-008": ("AC-22",),
+    "CI-009": ("SI-10",),
+}
 
 
 # ---------------------------------------------------------------- model
@@ -47,6 +95,10 @@ class Finding:
     fix: str
     file: str = ""
     line: int = 1
+
+    @property
+    def controls(self) -> list:
+        return list(NIST.get(self.rule, ()))
 
 
 @dataclass
@@ -63,7 +115,7 @@ class Agent:
     """A place where an agent runs: a repository folder or a CI job."""
     name: str
     mode: str = "default"
-    permissions: list = field(default_factory=list)  # (capacidad, estado, evidencia)
+    permissions: list = field(default_factory=list)  # (capability, state, evidence)
     data: list = field(default_factory=list)         # sensitive data within reach
     inputs: list = field(default_factory=list)       # third-party content it reads
     channels: list = field(default_factory=list)
@@ -799,7 +851,7 @@ def scan_folder(report: Report, folder: Path, sensitive: list, user: Path | None
     root = report.root
     rel = folder.relative_to(root).as_posix()
     prefix = "" if rel == "." else rel + "/"
-    agent = Agent("Claude Code" + ("" if rel == "." else f" en {rel}/"))
+    agent = Agent("Claude Code" + ("" if rel == "." else f" in {rel}/"))
     policy = Policy()
     scopes = []  # from lowest to highest priority
     if user:
@@ -1720,7 +1772,7 @@ def as_json(report: Report) -> dict:
                         "permissions": [{"capability": c, "state": s, "evidence": e} for c, s, e in a.permissions],
                         "sensitive_data": a.data, "untrusted_inputs": a.inputs,
                         "exfiltration_channels": [vars(c) for c in a.channels]} for a in report.agents],
-            "findings": [vars(f) for f in report.findings], "incomplete": report.incomplete,
+            "findings": [{**vars(f), "nist_800_53": f.controls} for f in report.findings], "incomplete": report.incomplete,
             "detected_not_analyzed": report.unsupported}
 
 
@@ -1742,7 +1794,8 @@ def to_text(report: Report, color: bool) -> str:
         out.append("")
     for f in report.findings:
         out += [f"{paint('[' + SEV_LABEL[f.severity] + ']', f.severity)} {f.rule} {f.title}",
-                f"    {f.file}:{f.line}", f"    {f.detail}", f"    Fix: {f.fix}", ""]
+                f"    {f.file}:{f.line}", f"    {f.detail}", f"    Fix: {f.fix}",
+                f"    Related controls ({NIST_CATALOG}): {', '.join(f.controls)}", ""]
     if report.incomplete:
         out += ["Incomplete analysis:"] + [f"  - {redact(i, 300)}" for i in report.incomplete] + [""]
     if report.unsupported:
@@ -1763,8 +1816,9 @@ def md(s) -> str:
 def to_markdown(report: Report) -> str:
     out = ["## agent-scan", "", f"**Overall risk: {verdict(report)}**", ""]
     if report.findings:
-        out += ["| Risk | Finding | Where | Fix |", "|---|---|---|---|"]
-        out += [f"| {SEV_LABEL[f.severity]} | **{md(f.title)}**<br>{md(f.detail)} | {md(f.file)}:{f.line} | {md(f.fix)} |" for f in report.findings]
+        out += [f"| Risk | Finding | Where | Fix | {NIST_CATALOG} |", "|---|---|---|---|---|"]
+        out += [f"| {SEV_LABEL[f.severity]} | **{md(f.title)}**<br>{md(f.detail)} | {md(f.file)}:{f.line} | {md(f.fix)} | {', '.join(f.controls)} |"
+                for f in report.findings]
         out.append("")
     for a in report.agents:
         out += [f"### {md(a.name)}", "", f"Mode: {md(redact(a.mode, 30))}", "", "| Permission | State | Detail |", "|---|---|---|"]
@@ -1785,7 +1839,7 @@ def to_sarif(report: Report) -> dict:
     for f in report.findings:
         rid = f"{f.rule}/{f.severity}"
         rules.setdefault(rid, {"id": rid, "shortDescription": {"text": f.title}, "help": {"text": f.fix},
-                               "properties": {"security-severity": score[f.severity], "tags": ["security", "ai-agent"]}})
+                               "properties": {"security-severity": score[f.severity], "tags": ["security", "ai-agent"] + [f"NIST-800-53/{c}" for c in f.controls]}})
         results.append({"ruleId": rid, "level": level[f.severity], "message": {"text": f"{f.title}. {f.detail} Fix: {f.fix}"},
                         "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.file.replace("~/", "home/") or "."},
                                                             "region": {"startLine": max(1, f.line)}}}]})

@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,29 @@ class Base(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = a.main([*args, str(self.dir)])
         return code, out.getvalue()
+
+
+class Nist(Base):
+    def test_every_rule_is_mapped_and_documented(self):
+        source = (ROOT / "agent_scan.py").read_text(encoding="utf-8")
+        used = set(re.findall(r'"([A-Z]{2,3}-\d{3})", ', source)) | set(re.findall(r'"([A-Z]{2,3}-\d{3})":', source))
+        self.assertEqual(used, set(a.NIST))
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        table = {c: set(re.findall(r"`([^`]+)`", rules)) for c, rules in
+                 re.findall(r"^\| ([A-Z]{2}-\d+(?:\(\d+\))?) \| [^|]+ \| ([^|]+) \|$", readme, re.M)}
+        expected = {}
+        for rule, controls in a.NIST.items():
+            for c in controls:
+                expected.setdefault(c, set()).add(rule)
+        self.assertEqual(table, expected)
+
+    def test_controls_in_every_format(self):
+        self.settings(permissions={"allow": ["Bash(*)"]})
+        r = self.scan()
+        self.assertIn(["AC-6", "CM-7"], [f["nist_800_53"] for f in a.as_json(r)["findings"]])
+        self.assertIn("Related controls (NIST SP 800-53 Rev. 5): AC-6, CM-7", a.to_text(r, False))
+        self.assertIn("| AC-6, CM-7 |", a.to_markdown(r))
+        self.assertIn("NIST-800-53/CM-7", json.dumps(a.to_sarif(r)))
 
 
 class Bash(unittest.TestCase):
