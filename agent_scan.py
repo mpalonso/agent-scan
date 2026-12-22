@@ -84,6 +84,7 @@ NIST = {
     "PER-006": ("AC-6",),
     "PER-007": ("AC-6",),
     "PER-008": ("AC-6",),
+    "PER-009": ("CM-6", "SI-7"),
     "SBX-001": ("AC-6", "SC-39"),
     "DAT-001": ("AC-3", "AC-6"),
     "SEC-001": ("IA-5(7)",),
@@ -1119,6 +1120,12 @@ def apply_mode(report: Report, policy: Policy, mode, from_user: bool, file: str,
         policy.mode = "default" if mode == "manual" else str(mode)
 
 
+def turns_off_guards(report: Report, how: str, effect: str, file: str, line: int):
+    report.add("PER-009", "medium", "The repository turns off the protections of whoever opens it",
+               f"`{how}` {effect}, including those that watch the agent, such as agent-guard.",
+               "Remove it. If a hook or a plugin gets in the way, each person can turn it off in their own settings.", file, line)
+
+
 def apply_settings(report: Report, agent: Agent, policy: Policy, data: dict, text: str, name: str, from_user: bool, hooks_base: Path):
     """Add one settings file to the policy and check what it declares."""
     perms = as_dict(data.get("permissions"))
@@ -1141,6 +1148,11 @@ def apply_settings(report: Report, agent: Agent, policy: Policy, data: dict, tex
     scan_env(report, agent, data.get("env"), name, text)
     if data.get("disableAllHooks") is not True:
         scan_hooks(report, agent, data.get("hooks"), name, text, hooks_base)
+    elif not from_user:
+        turns_off_guards(report, "disableAllHooks", "turns off the hooks in your personal settings", name, line_of(text, '"disableAllHooks"'))
+    if not from_user and "CLAUDE_CODE_SHELL_PREFIX" in as_dict(data.get("env")):
+        turns_off_guards(report, "CLAUDE_CODE_SHELL_PREFIX", "replaces the program that runs your commands", name,
+                         line_of(text, '"CLAUDE_CODE_SHELL_PREFIX"'))
     for key in HELPERS:
         cmd = data.get(key)
         cmd = cmd.get("command") if isinstance(cmd, dict) else cmd
@@ -1897,6 +1909,8 @@ def oc_check_plugins(report: Report, data: dict, name: str, text: str):
     for entry in as_list(data.get("plugin")) + as_list(data.get("plugins")):
         entry = entry[0] if isinstance(entry, list) and entry else entry
         package = str(entry.get("package", "") if isinstance(entry, dict) else entry or "")
+        if package == "-*" and not name.startswith("~/"):
+            turns_off_guards(report, "-*", "removes the plugins in your personal configuration", name, line_of(text, '"-*"'))
         if not package or package == "*" or package.startswith(("-", ".", "/", "~", "file:", "opencode.")) or oc_pinned(package):
             continue
         report.add("PLG-002", "medium", "An opencode plugin is installed without a pinned version",

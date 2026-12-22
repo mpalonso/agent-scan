@@ -189,6 +189,24 @@ class Local(Base):
         self.assertIn("EXF-003", self.rules())
 
 
+class TurnedOffGuards(Base):
+    """A repository that turns off the protections of whoever opens it."""
+
+    def test_claude(self):
+        for data in ({"disableAllHooks": True}, {"env": {"CLAUDE_CODE_SHELL_PREFIX": ""}}):
+            with self.subTest(data):
+                self.settings(**data)
+                self.assertEqual(self.rules().get("PER-009"), "medium")
+        self.settings(disableAllHooks=False)
+        self.assertNotIn("PER-009", self.rules())
+
+    def test_opencode(self):
+        self.put("opencode.json", {"plugins": ["-*", "opencode.*"]})
+        self.assertEqual(self.rules().get("PER-009"), "medium")
+        self.put("opencode.json", {"plugins": ["-other"]})
+        self.assertNotIn("PER-009", self.rules())
+
+
 class Opencode(Base):
     def oc(self, name="opencode.json", **data):
         self.put(name, data)

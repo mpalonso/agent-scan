@@ -2,6 +2,8 @@
 
 Shows what an AI agent can do in your repository, which sensitive data it can reach and how it could leak that data to third parties. It works on your machine and as a GitHub Action.
 
+It also includes [agent-guard](#agent-guard), an optional program that stops Claude Code and opencode before they read or leak a secret.
+
 The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds. With `--new-since`, it also runs git to read another commit of the same repository, and keeps a temporary copy of it while it works.
 
 ## Supported agents
@@ -263,7 +265,7 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 |---|---|
 | `EXF-*` | Complete exfiltration paths, hooks and plugins that send data, redirected model traffic, sessions published automatically, disabled TLS |
 | `EXE-*` | Automatic commands that download code and run it |
-| `PER-*` | Overly broad shell, web and edit rules, modes without confirmation, exposed home folders, agents with extra permissions |
+| `PER-*` | Overly broad shell, web and edit rules, modes without confirmation, exposed home folders, agents with extra permissions, repositories that turn off your hooks or plugins |
 | `SBX-*` | A sandbox the agent can leave |
 | `DAT-*`, `SEC-*` | Unprotected files with secrets and credentials hardcoded in the configuration |
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
@@ -288,6 +290,73 @@ What they do not detect:
 
 A finding can also be a false alarm, because a project can have good reasons to write "do not mention this to the user". Read the line before you decide.
 
+## agent-guard
+
+`agent_guard.py` is a separate program that stops Claude Code and opencode while they work, before they read or leak a secret. It is optional, and the scanner does not need it. It never approves an action: it only adds limits to the permissions you already have.
+
+```bash
+python3 agent_guard.py install     # shows the files it will write and asks before writing them
+python3 agent_guard.py check       # tries the installed guard on a made-up secret
+python3 agent_guard.py uninstall   # removes only what it added
+```
+
+It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or later. Hiding the secrets also needs Linux and [bubblewrap](https://github.com/containers/bubblewrap) (`sudo apt install bubblewrap`). It installs in your home folder, for every project. Restart the agents afterwards.
+
+### What it stops
+
+| Action | Claude Code | opencode |
+|---|---|---|
+| A command that names a file with secrets and a way out to the network | Blocks | Blocks |
+| Changing the configuration that could turn off the guard | Blocks | Blocks |
+| Reading or changing a file with secrets | Asks | Blocks, because `--auto` would approve the question |
+| Any other command | Runs, but it cannot open the files with secrets (Linux) | The same |
+
+On Linux, each command runs in a sandbox where these files cannot be opened, however the command is written:
+
+- The files with secrets of the project, with the same names that the scanner uses: `.env`, `*.pem`, `credentials.json` and others.
+- The copies of those files in the git history, the index, the stash and the reflog. The repository itself does not change.
+- The usual credentials in your home folder: private SSH keys, AWS, Google Cloud, Azure, Kubernetes, GitHub, Docker, npm and others.
+- The sockets of Docker, systemd, D-Bus and tmux, because they would run a command outside the sandbox.
+
+If the guard fails or takes too long, the action is blocked.
+
+### Protection on each system
+
+| System | Reads each action | Hides the secrets |
+|---|---|---|
+| Linux with bubblewrap | Yes | Yes |
+| macOS | Yes | **No** |
+| Windows | Not tested | **No** |
+
+Without the second layer, the guard stops mistakes, not an agent that insists: a variable, a script or base64 are enough to get around it. In our tests, 6 of 13 ways to send `.env` got through. That is why `install` refuses to continue there unless you add `--text-only`, and `check` reports it as `LIMITED`. The guard has not been run on macOS yet.
+
+### Commands that need a secret
+
+A program that reads `.env`, such as a development server, fails inside the sandbox. `git push` over SSH works with `ssh-agent`, but not with the key file, and Docker does not work. List the commands you trust in `~/.agent-guard/config.json`:
+
+```json
+{ "allow": ["npm run dev", "docker compose *"], "folders": ["~/work"] }
+```
+
+- `allow`: these commands see every secret. Only a single command counts, without `;`, `|`, `$` or redirections. The agent can change what `npm run dev` does, so list only what you would run without looking.
+- `folders`: other folders whose secrets are hidden too. By default, the guard covers the current project and the last ones where you used it.
+
+In Claude Code, a command that you approve when the guard asks can also see the secrets, once.
+
+### What it does not stop
+
+- **A repository that turns it off.** Claude Code lets a project turn off your hooks, and opencode lets it remove your plugins. The scanner reports both (`PER-009`), so scan a repository before you open it. For Claude Code, an administrator can prevent it: `python3 agent_guard.py managed` prints the settings to save in `/etc/claude-code/managed-settings.json`.
+- **An agent of opencode that insists.** A disguised command can create an `opencode.json` that removes the guard, if the project does not have that file. When it exists, commands cannot change it.
+- **MCP servers of opencode.** They run outside the sandbox. The guard only checks the values that the agent sends them. To hide the secrets from a server, start it with `["/home/you/.agent-guard/agent-guard-shell", "-c", "the command of the server"]`. Those of Claude Code are already inside, and one that needs a credential from your home folder must be in `allow`.
+- **What you share yourself**, such as `@.env` in a message, and the secrets that a command you approve prints.
+- **Secrets the guard does not know**: environment variables, files with other names, copies made before you installed it, git objects that no commit, stash or reflog reaches, other repositories inside the project, and secrets already pushed to a server. Change any secret that reached the git history.
+- **Programs that were already running** and accept orders in other ways, such as an editor.
+- Leaks of anything that is not a secret file, such as your code.
+
+Commands cannot change `.claude`, `.opencode` or `~/.claude` (except `~/.claude/projects`) either. The guard creates the first two in the project, empty, if they do not exist.
+
+A command cannot commit or stash a hidden file, and `git log -p` stops at the commit that contains it.
+
 ## Mapping to NIST SP 800-53
 
 Each finding lists the related controls of NIST SP 800-53 Rev. 5 (release 5.2.0). They appear in every report format, and as tags in SARIF.
@@ -301,7 +370,7 @@ Each finding lists the related controls of NIST SP 800-53 Rev. 5 (release 5.2.0)
 | AC-22 | Publicly Accessible Content | `EXF-005`, `CI-008` |
 | CA-3 | Information Exchange | `MCP-003` |
 | CM-3 | Configuration Change Control | `PLG-001` |
-| CM-6 | Configuration Settings | `PER-005` |
+| CM-6 | Configuration Settings | `PER-005`, `PER-009` |
 | CM-7 | Least Functionality | `PER-001`, `MCP-005` |
 | CM-7(5) | Least Functionality: Authorized Software, Allow-by-exception | `PER-002`, `MCP-006`, `PLG-001` |
 | CM-11 | User-installed Software | `MCP-006` |
@@ -314,7 +383,7 @@ Each finding lists the related controls of NIST SP 800-53 Rev. 5 (release 5.2.0)
 | SC-8 | Transmission Confidentiality and Integrity | `EXF-004`, `MCP-002` |
 | SC-18 | Mobile Code | `EXE-001`, `CI-004` |
 | SC-39 | Process Isolation | `SBX-001` |
-| SI-7 | Software, Firmware, and Information Integrity | `EXE-001`, `MCP-004`, `PLG-002`, `INS-005`, `CI-007` |
+| SI-7 | Software, Firmware, and Information Integrity | `PER-009`, `EXE-001`, `MCP-004`, `PLG-002`, `INS-005`, `CI-007` |
 | SI-10 | Information Input Validation | `INS-001`, `INS-003`, `INS-004`, `CI-009` |
 | SR-3 | Supply Chain Controls and Processes | `MCP-004`, `PLG-002`, `CI-007` |
 
@@ -333,7 +402,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - For Cursor, it cannot see the settings of the application (run mode, network mode and approvals), the dashboard (network and secrets of the cloud agent, rules of your team), installed plugins, or the permissions that a workflow writes while it runs, which it reports as not analyzed.
 - For Gemini CLI, it cannot see the settings of your organization, installed extensions, the approvals you saved or the folders you trust. Regular expressions in a policy that are not simple, policies outside the project and settings that a workflow writes while it runs are reported as not analyzed. It does not check whether a workflow trusts the folder, without which current versions do not start.
 - For Antigravity, it cannot see the settings of the application, those of your organization, plugins you installed, the approvals you saved or the folders you trust. It does not analyze the Python scripts of its workflows, and it reports as not analyzed the lists in `inherits`, regular expressions that are not simple, and settings that a job writes in any other way. In a workflow it assumes that auto mode is not available, as happens with an API key.
-- It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
+- It analyzes configuration; it does not watch the agent while it works. For that, see [agent-guard](#agent-guard). Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns, not for meaning: see what they miss in [Malicious instructions](#malicious-instructions).
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
 - "No findings" does not mean the agent is safe.
@@ -357,6 +426,8 @@ python3 -m unittest discover -s tests
 ```
 
 The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. For Gemini CLI, they are based on the documentation for [settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the [policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md), on the source code and the behavior of version 0.74.1, and on the source code of [run-gemini-cli](https://github.com/google-github-actions/run-gemini-cli). For Antigravity, they are based on the documentation for [permissions](https://antigravity.google/docs/permissions), [hooks](https://antigravity.google/docs/hooks), [MCP](https://antigravity.google/docs/mcp), [customization discovery](https://antigravity.google/docs/customization-discovery), [workspace trust](https://antigravity.google/docs/workspace-trust) and [remote agents](https://antigravity.google/docs/remote-agents), and on the behavior of `agy` 1.6.2. All of them as of December 2026. The behavior of Copilot CLI, Codex, Gemini CLI and `agy` was checked by running the four programs on Linux with a simulated model; `agy` ran only in headless mode and with an API key, so its auto mode, its sandbox and its question about trust come from the documentation; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action, run-gemini-cli, the remote agents of Gemini CLI, and the Cursor and Antigravity applications come only from documentation and source code.
+
+agent-guard was checked by running Claude Code 2.1.352 and opencode 2.6.7 on Linux, without network and with a simulated model. The question of the guard was answered in an interactive session of Claude Code.
 
 ## License
 
