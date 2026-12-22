@@ -13,6 +13,11 @@ inputs:
   ignore:
     description: Rules to skip (RULE or RULE:FILE), one per line.
     default: ""
+  new-only:
+    description: >-
+      "true" to report, and fail on, only what a pull request adds to its base branch. Needs `fetch-depth: 2` in
+      actions/checkout, or `fetch-depth: 0` with a merge queue. In other events everything is reported.
+    default: "false"
   sarif-file:
     description: Where to save the SARIF report. Leave empty to skip it.
     default: ""
@@ -25,10 +30,27 @@ runs:
         FAIL_ON: ${{ inputs.fail-on }}
         EXCLUDE: ${{ inputs.exclude }}
         IGNORE: ${{ inputs.ignore }}
+        NEW_ONLY: ${{ inputs.new-only }}
         SARIF_FILE: ${{ inputs.sarif-file }}
+        EVENT: ${{ github.event_name }}
+        EVENT_SHA: ${{ github.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         ACTION_DIR: ${{ github.action_path }}
       run: |
         set -euo pipefail
+        # The commit to compare with comes from GitHub, never from the pull request: in these events the first
+        # parent of the commit that GitHub creates to test the merge is the base branch.
+        since=""
+        case "$NEW_ONLY:$EVENT" in
+          true:pull_request | true:pull_request_review | true:pull_request_review_comment)
+            [ "$EVENT_SHA" != "$PR_HEAD_SHA" ] || { echo "::error::agent-scan: new-only needs the merge commit of the pull request"; exit 2; }
+            since="$EVENT_SHA^1" ;;
+          true:merge_group) since="${QUEUE_BASE_SHA:?agent-scan: the merge queue did not say what its base is}" ;;
+          true:*) echo "agent-scan: new-only has no base to compare with in the event $EVENT, so everything is reported" ;;
+          false:*) ;;
+          *) echo "::error::agent-scan: new-only must be true or false"; exit 2 ;;
+        esac
         # Separate environment and isolated mode (-I): nothing from the analyzed repository is imported or executed.
         python3 -m venv "$RUNNER_TEMP/agent-scan-venv"
         py="$RUNNER_TEMP/agent-scan-venv/bin/python"
@@ -36,6 +58,7 @@ runs:
         args=(--fail-on "$FAIL_ON" --output "markdown=$RUNNER_TEMP/agent-scan.md")
         while IFS= read -r v; do [ -z "$v" ] || args+=("--exclude=$v"); done <<< "$EXCLUDE"
         while IFS= read -r v; do [ -z "$v" ] || args+=("--ignore=$v"); done <<< "$IGNORE"
+        [ -z "$since" ] || args+=("--new-since=$since")
         [ -z "$SARIF_FILE" ] || args+=(--output "sarif=$SARIF_FILE")
         # The analyzed text must not trigger Actions commands (::command::)
         stop="agent-scan-$("$py" -I -c 'import secrets; print(secrets.token_hex(16))')"
@@ -43,5 +66,8 @@ runs:
         code=0
         "$py" -I "$ACTION_DIR/agent_scan.py" "${args[@]}" -- "$SCAN_PATH" || code=$?
         echo "::$stop::"
+        if [ "$code" = 2 ] && [ -n "$since" ]; then
+          echo "::error::agent-scan could not run. If the base commit is not available, set fetch-depth: 2 in actions/checkout (0 with a merge queue) and do not set its ref."
+        fi
         [ ! -f "$RUNNER_TEMP/agent-scan.md" ] || cat "$RUNNER_TEMP/agent-scan.md" >> "$GITHUB_STEP_SUMMARY"
         exit "$code"

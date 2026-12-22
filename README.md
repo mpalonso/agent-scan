@@ -2,7 +2,7 @@
 
 Shows what an AI agent can do in your repository, which sensitive data it can reach and how it could leak that data to third parties. It works on your machine and as a GitHub Action.
 
-The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds.
+The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds. With `--new-since`, it also runs git to read another commit of the same repository, and keeps a temporary copy of it while it works.
 
 ## Supported agents
 
@@ -28,6 +28,7 @@ Requires Python 3.9 or later. Analyzing workflows also requires PyYAML (`python3
 python3 agent_scan.py /path/to/repo                  # report on screen
 python3 agent_scan.py /path/to/repo --include-user   # also reads your personal configuration
 python3 agent_scan.py . --fail-on high               # exits with an error on high or critical risk
+python3 agent_scan.py . --new-since main             # only what your folder adds to main
 python3 agent_scan.py . --output sarif=report.sarif --output markdown=report.md
 ```
 
@@ -37,12 +38,12 @@ Try it on the examples: `python3 agent_scan.py examples/vulnerable`.
 |---|---|
 | 0 | No findings at the `--fail-on` level, or the option was not used |
 | 1 | At least one finding at that level or above |
-| 2 | Invalid arguments |
+| 2 | Invalid arguments, or the commit of `--new-since` is not available |
 | 3 | With `--fail-on`: no findings at that level, but some file could not be analyzed |
 
 ## Use in GitHub Actions
 
-Add this workflow to the repository you want to check. Replace `COMMIT_SHA` with the full SHA of the commit you want to use:
+Add this workflow to the repository you want to check. Replace `COMMIT_SHA` with the full SHA of the version you want to use, as explained in [Versions](#versions):
 
 ```yaml
 name: agent-scan
@@ -56,14 +57,53 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: mpalonso/agent-scan@COMMIT_SHA
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.7.0
         with:
           fail-on: high
 ```
 
-The report appears in the job summary. Inputs: `path`, `fail-on`, `exclude`, `ignore` and `sarif-file`. The action downloads PyYAML, and tomli if Python is older than 3.11, from PyPI into a separate environment.
+The report appears in the job summary. Inputs: `path`, `fail-on`, `exclude`, `ignore`, `new-only` and `sarif-file`. The action downloads PyYAML, and tomli if Python is older than 3.11, from PyPI into a separate environment.
 
 Use `pull_request`, not `pull_request_target`: the scanner does not need secrets.
+
+### Only what a pull request adds
+
+If the repository already has findings that you are not going to fix now, `new-only` leaves them out, and the job fails only because of what the pull request adds:
+
+```yaml
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the pull request and its base; use 0 with a merge queue
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.7.0
+        with:
+          fail-on: high
+          new-only: true
+```
+
+The scanner analyzes the base branch too and compares both results. There is no file with accepted findings, because a pull request could edit it. GitHub says which commit is the base; the pull request cannot choose it. If that commit is not available, the job fails instead of passing.
+
+A finding is left out only if the base has the same one, in the same file and with the same risk or more. When in doubt, it is new:
+
+- Moving a line does not make its finding new. Changing that line does, and so does repeating it.
+- Any change to an MCP server, to the source of a plugin or to a hook script that already had a finding makes its findings new, even if the report looks the same.
+- An exfiltration path (`EXF-001`) and the files with secrets (`DAT-001`) are new when they gain something: another file, another way out or another source of third-party content. Removing something does not make them new.
+- Renaming a file, or a job of a workflow, makes its findings new.
+- Files that could not be analyzed always count, even if the base has the same ones. Use `exclude` for those you accept.
+
+It works in `pull_request`, `pull_request_review`, `pull_request_review_comment` and `merge_group`. In any other event, such as `push`, everything is reported. Run it in its own job: an earlier step that runs code from the pull request could alter the result.
+
+With `pull_request`, GitHub uses the workflow file of the pull request itself, so whoever opens it can also remove the scan. Require approval for changes to `.github/` with CODEOWNERS and branch protection.
+
+### Versions
+
+[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.7.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
+
+```bash
+git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.7.0^{}'
+```
+
+Dependabot updates both the SHA and the comment if you enable it for `github-actions`. There is no moving tag such as `v0`. Until 1.0, a new minor version can add rules or change their severity, so it can report findings that the previous one did not; a patch version only fixes errors.
 
 ## What it reads
 
@@ -197,6 +237,18 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
 - "No findings" does not mean the agent is safe.
+
+## Release a version
+
+1. Change `VERSION` in `agent_scan.py`, add its section to `CHANGELOG.md` and update the version in the examples of this file. The tests check that the three match.
+2. When the commit is in `main` and its workflow has passed, tag it and push only that tag:
+
+```bash
+git tag -a v0.7.0 -m "agent-scan 0.7.0" main
+git push origin v0.7.0
+```
+
+Never move or reuse a published tag: if something is wrong, release another version.
 
 ## Tests
 

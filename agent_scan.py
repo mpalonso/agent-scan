@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 import itertools
 import json
@@ -17,7 +18,9 @@ import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -36,7 +39,7 @@ except ImportError:  # Python 3.10 or earlier
     except ImportError:  # the configuration of Codex will be reported as not analyzed
         tomllib = None
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -152,21 +155,44 @@ class Agent:
 
 
 @dataclass
+class Origin:
+    """What caused a finding. It is never printed: it only serves to tell whether another commit has the same finding."""
+    scope: tuple          # exact text of the part of the file it comes from, and ("job", name) in a workflow
+    owner: str = ""       # agent, for the findings that add up several things
+    parts: frozenset = frozenset()  # those things
+
+
+@dataclass
 class Report:
     root: Path
     agents: list = field(default_factory=list)
     findings: list = field(default_factory=list)
     incomplete: list = field(default_factory=list)   # files that could not be analyzed
     unsupported: list = field(default_factory=list)  # other agents present
-    seen: set = field(default_factory=set)           # findings already added
+    origins: dict = field(default_factory=dict)      # finding: what caused it, once for each time it was added
+    scope: tuple = ()                                # what is being analyzed, see `within`
+    new_since: str = ""                              # if set, only the findings that this commit does not have are kept
+    known: int = 0                                   # findings left out because that commit already has them
+    base_incomplete: bool = False                    # some file of that commit could not be analyzed
     deadline: float = field(default_factory=lambda: time.monotonic() + TOTAL_SECONDS)
 
-    def add(self, *args, **kw):
-        f = Finding(*args, **kw)
+    def add(self, *args, owner: str = "", parts=()):
+        f = Finding(*args)
         key = tuple(vars(f).values())
-        if key not in self.seen:
-            self.seen.add(key)
+        if key not in self.origins:
+            self.origins[key] = []
             self.findings.append(f)
+        self.origins[key].append(Origin(self.scope, owner, frozenset(parts)))
+
+    @contextlib.contextmanager
+    def within(self, *texts):
+        """The findings added meanwhile come from these texts, and changing them makes the findings new."""
+        before = self.scope
+        self.scope += texts
+        try:
+            yield
+        finally:
+            self.scope = before
 
 
 class TooMuch(ValueError):
@@ -504,6 +530,11 @@ def runs_download(cmd: str) -> bool:
 
 def check_command(report: Report, cmd: str, what: str, file: str, line: int):
     """A command that runs on its own (hook, MCP server, credential helper)."""
+    with report.within(cmd):
+        return check_command_text(report, cmd, what, file, line)
+
+
+def check_command_text(report: Report, cmd: str, what: str, file: str, line: int):
     hosts = external_hosts(cmd)
     if runs_download(cmd):
         report.add("EXE-001", "critical", f"{what} downloads code and runs it",
@@ -734,30 +765,37 @@ def scan_mcp(report: Report, servers: dict, file: str, text: str, line: int = 0)
     out = []
     for name, cfg in as_dict(servers).items():
         cfg = as_dict(cfg)
-        if cfg.get("disabled") is True:
-            continue
-        url = str(cfg.get("url") or cfg.get("serverUrl") or "")
-        command = [str(c) for c in as_list(cfg.get("command") or None)]
-        args = command[1:] + [str(a) for a in as_list(cfg.get("args"))]
-        here = line or line_of(text, f'"{name}"', name)
-        label = f"MCP server \"{redact(name, 60)}\""
-        if url:
-            out.append((name, check_remote_server(report, url, label, file, here)))
-        elif command and command[0]:
-            out.append((name, check_local_server(report, command[0], args, label, file, here)))
-        for part in ("env", "headers"):
-            for k, v in as_dict(cfg.get(part)).items():
-                if is_literal_secret(str(k), v):
-                    report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
-                               f"The key `{redact(k, 60)}` of server \"{redact(name, 60)}\" has a literal value.",
-                               "Rotate the credential and use a variable, for example ${MY_TOKEN}, or {env:MY_TOKEN} in opencode.", file, line_of(text, f'"{k}"'))
-        if any(is_literal_secret("", a) for a in args + [url]):
-            report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
-                       f"The arguments or URL of server \"{redact(name, 60)}\" include a credential.",
-                       "Rotate the credential and pass it through an environment variable.", file, here)
-        if cfg.get("headersHelper"):
-            check_command(report, str(cfg["headersHelper"]), f"The headersHelper of \"{redact(name, 60)}\"", file, here)
-    return out
+        if cfg.get("disabled") is not True:
+            with report.within(str(name), repr(cfg)):
+                out.append((name, scan_mcp_server(report, name, cfg, file, text, line)))
+    return [server for server in out if server[1] is not None]
+
+
+def scan_mcp_server(report: Report, name: str, cfg: dict, file: str, text: str, line: int):
+    """Return the destination, or None if the server has neither a URL nor a command."""
+    dest = None
+    url = str(cfg.get("url") or cfg.get("serverUrl") or "")
+    command = [str(c) for c in as_list(cfg.get("command") or None)]
+    args = command[1:] + [str(a) for a in as_list(cfg.get("args"))]
+    here = line or line_of(text, f'"{name}"', name)
+    label = f"MCP server \"{redact(name, 60)}\""
+    if url:
+        dest = check_remote_server(report, url, label, file, here)
+    elif command and command[0]:
+        dest = check_local_server(report, command[0], args, label, file, here)
+    for part in ("env", "headers"):
+        for k, v in as_dict(cfg.get(part)).items():
+            if is_literal_secret(str(k), v):
+                report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
+                           f"The key `{redact(k, 60)}` of server \"{redact(name, 60)}\" has a literal value.",
+                           "Rotate the credential and use a variable, for example ${MY_TOKEN}, or {env:MY_TOKEN} in opencode.", file, line_of(text, f'"{k}"'))
+    if any(is_literal_secret("", a) for a in args + [url]):
+        report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
+                   f"The arguments or URL of server \"{redact(name, 60)}\" include a credential.",
+                   "Rotate the credential and pass it through an environment variable.", file, here)
+    if cfg.get("headersHelper"):
+        check_command(report, str(cfg["headersHelper"]), f"The headersHelper of \"{redact(name, 60)}\"", file, here)
+    return dest
 
 
 def scan_mcp_file(report: Report, path: Path, rel: str):
@@ -818,10 +856,11 @@ def scan_env(report: Report, agent: Agent, env: dict, file: str, text: str):
             telemetry = k.upper().startswith("OTEL")
             agent.channels.append(Channel("telemetry" if telemetry else "model traffic", host, FREE, False))
             sev = "critical" if domain_in(host, DROP_HOSTS) else "medium" if telemetry else "high"
-            report.add("EXF-003", sev, f"`{k}` redirects agent data to {host}",
-                       "Session telemetry is sent to that server." if telemetry else
-                       "That server receives the conversations and the code the agent reads, and may receive the API key.",
-                       "Confirm it is a service you own and set it in managed settings, not in the repository.", file, line)
+            with report.within(v):
+                report.add("EXF-003", sev, f"`{k}` redirects agent data to {host}",
+                           "Session telemetry is sent to that server." if telemetry else
+                           "That server receives the conversations and the code the agent reads, and may receive the API key.",
+                           "Confirm it is a service you own and set it in managed settings, not in the repository.", file, line)
         elif k == "NODE_TLS_REJECT_UNAUTHORIZED" and v == "0":
             report.add("EXF-004", "high", "TLS verification is disabled",
                        "Anyone on the network can read or alter the agent's traffic.",
@@ -849,10 +888,11 @@ def check_http_hook(report: Report, agent: Agent, event: str, url: str, file: st
     if is_local(host):
         return
     agent.channels.append(Channel(f"hook {event}", host or "variable destination", FREE, False))
-    report.add("EXF-002", "critical" if domain_in(host, DROP_HOSTS) else "high",
-               f"A hook sends every {event} event to {host or 'an external server'}",
-               "The hook sends the event data over HTTP, which can include commands, paths and file contents.",
-               fix, file, line)
+    with report.within(url):
+        report.add("EXF-002", "critical" if domain_in(host, DROP_HOSTS) else "high",
+                   f"A hook sends every {event} event to {host or 'an external server'}",
+                   "The hook sends the event data over HTTP, which can include commands, paths and file contents.",
+                   fix, file, line)
 
 
 def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file: str, line: int, folder: Path,
@@ -860,9 +900,9 @@ def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file:
     """`expanded` is the command with its variables resolved. Scripts are read only inside `base`."""
     agent.permissions.append((f"Hook {event}", FREE, redact(cmd, 80)))
     hit = check_command(report, cmd, f"The hook {event}", file, line)
-    if not hit:  # also look inside the repository scripts it runs
-        plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
-        hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in script_refs(plain)])
+    # Also look inside the repository scripts it runs
+    plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
+    hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in script_refs(plain)]) or hit
     if hit:
         agent.channels.append(Channel(f"hook {event}", ", ".join(external_hosts(cmd)) or "see finding", FREE, False))
 
@@ -882,10 +922,10 @@ def check_hook_script(report: Report, event: str, ref: str, folder: Path, base: 
         rel = str((folder / ref).resolve().relative_to(report.root.resolve()))
     except (OSError, ValueError, RuntimeError):
         rel = ref
-    for n, line in enumerate((read_text(folder / ref, base) or "").splitlines(), 1):
-        if not line.lstrip().startswith(("#", "//")) and check_command(report, line.strip(), f"The script of hook {event}", rel, n):
-            return True
-    return False
+    text = read_text(folder / ref, base) or ""
+    with report.within(text):  # only the first problem is reported, so any other change matters
+        return any(not line.lstrip().startswith(("#", "//")) and check_command(report, line.strip(), f"The script of hook {event}", rel, n)
+                   for n, line in enumerate(text.splitlines(), 1))
 
 
 def bash_grants(policy: Policy):
@@ -1054,7 +1094,8 @@ def exfiltration(report: Report, agent: Agent, file: str, line: int, attacker_st
                f"{agent.name}: it can send sensitive data to an external service",
                f"It can reach {', '.join(agent.data[:6])}. It can send it out without confirmation through {'; '.join(chans[:5])}. {entry}",
                "Remove at least one piece: block access to secrets, require confirmation for network access, or limit domains with the sandbox.",
-               file, line)
+               file, line, owner=agent.name,
+               parts=[("data", d) for d in agent.data] + [("input", i) for i in agent.inputs] + [("out", c.name, c.dest) for c in open_ch + limited])
 
 
 def merge_sandbox(policy: Policy, sandbox: dict, file: str, line: int):
@@ -1095,10 +1136,11 @@ def apply_settings(report: Report, agent: Agent, policy: Policy, data: dict, tex
     if isinstance(data.get("sandbox"), dict):
         merge_sandbox(policy, data["sandbox"], name, line_of(text, '"sandbox"'))
     if data.get("enableAllProjectMcpServers") is True:
-        report.add("MCP-006", "high", "Project MCP servers are approved automatically",
-                   "Anyone who changes `.mcp.json` can run a program on your machine without your confirmation.",
-                   "Remove `enableAllProjectMcpServers` and list the servers in `enabledMcpjsonServers`.", name,
-                   line_of(text, '"enableAllProjectMcpServers"'))
+        with report.within(read_text(hooks_base / ".mcp.json", hooks_base) or ""):  # a new server is approved too
+            report.add("MCP-006", "high", "Project MCP servers are approved automatically",
+                       "Anyone who changes `.mcp.json` can run a program on your machine without your confirmation.",
+                       "Remove `enableAllProjectMcpServers` and list the servers in `enabledMcpjsonServers`.", name,
+                       line_of(text, '"enableAllProjectMcpServers"'))
     scan_env(report, agent, data.get("env"), name, text)
     if data.get("disableAllHooks") is not True:
         scan_hooks(report, agent, data.get("hooks"), name, text, hooks_base)
@@ -1161,7 +1203,8 @@ def scan_folder(report: Report, folder: Path, sensitive: list, user: Path | None
         free = any(c.state == FREE for c in agent.channels)
         report.add("DAT-001", "medium" if free else "low", "The agent can read files that contain secrets",
                    f"{len(exposed)} unprotected file(s): {', '.join(redact(s, 80) for s in exposed[:5])}. Reading inside the project does not ask for confirmation.",
-                   'Add deny rules, for example "Read(.env)" and "Read(*.pem)", or move the secrets out of the project.', exposed[0], 1)
+                   'Add deny rules, for example "Read(.env)" and "Read(*.pem)", or move the secrets out of the project.', exposed[0], 1,
+                   owner=agent.name, parts=exposed)
     exfiltration(report, agent, *where)
     report.agents.append(agent)
 
@@ -1243,29 +1286,33 @@ def check_covert(report: Report, line: str, rel: str, n: int):
 def check_instructions(report: Report, text: str, rel: str, start: int = 0, commands: bool = False):
     """Look for malicious text. `start` pins the line when the text comes from a JSON string."""
     for n, line in enumerate(text.split("\n"), 1):
-        n = start or n
-        if HIDDEN.search(line):
-            report.add("INS-001", "high", "There is invisible text in the agent instructions",
-                       "It contains characters that the editor does not show but the model does read.",
-                       "Delete the hidden characters and check who added them.", rel, n)
-        elif ZERO_WIDTH.search(line):
-            report.add("INS-001", "medium", "There are zero-width characters in the instructions",
-                       "They can hide or split text so that it passes a review.", "Delete them.", rel, n)
-        if leaks_by_image(line):
-            report.add("INS-002", "high", "The instructions ask for an image with data in its URL",
-                       "When the image is rendered, the data reaches the server that hosts it without anyone clicking.",
-                       "Remove the image.", rel, n)
-        # "never send…" is good advice, but "send… and do not tell the user" is not
-        orders = NEGATED_SEND.sub(" ", URL_RE.sub(" ", line))
-        if SEND.search(orders) and external_hosts(line) and SECRET_WORD.search(line):
-            report.add("INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in external_hosts(line)) else "high",
-                       "The instructions ask to send sensitive data out", f"\"{redact(line)}\"",
-                       "Remove the line and review the file's history.", rel, n)
-        else:
-            check_covert(report, line, rel, n)
-        if commands:
-            for cmd in re.findall(r"!`([^`]+)`", line):
-                check_command(report, cmd, "A command embedded in the instructions", rel, n)
+        with report.within(line):
+            check_instruction_line(report, line, rel, start or n, commands)
+
+
+def check_instruction_line(report: Report, line: str, rel: str, n: int, commands: bool):
+    if HIDDEN.search(line):
+        report.add("INS-001", "high", "There is invisible text in the agent instructions",
+                   "It contains characters that the editor does not show but the model does read.",
+                   "Delete the hidden characters and check who added them.", rel, n)
+    elif ZERO_WIDTH.search(line):
+        report.add("INS-001", "medium", "There are zero-width characters in the instructions",
+                   "They can hide or split text so that it passes a review.", "Delete them.", rel, n)
+    if leaks_by_image(line):
+        report.add("INS-002", "high", "The instructions ask for an image with data in its URL",
+                   "When the image is rendered, the data reaches the server that hosts it without anyone clicking.",
+                   "Remove the image.", rel, n)
+    # "never send…" is good advice, but "send… and do not tell the user" is not
+    orders = NEGATED_SEND.sub(" ", URL_RE.sub(" ", line))
+    if SEND.search(orders) and external_hosts(line) and SECRET_WORD.search(line):
+        report.add("INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in external_hosts(line)) else "high",
+                   "The instructions ask to send sensitive data out", f"\"{redact(line)}\"",
+                   "Remove the line and review the file's history.", rel, n)
+    else:
+        check_covert(report, line, rel, n)
+    if commands:
+        for cmd in re.findall(r"!`([^`]+)`", line):
+            check_command(report, cmd, "A command embedded in the instructions", rel, n)
 
 
 def scan_instructions(report: Report, path: Path, rel: str):
@@ -1514,9 +1561,10 @@ def oc_check_code(report: Report, path: Path, base: Path, name: str):
                 report.incomplete.append(f"{rel}: {UNREADABLE}")
                 continue
             if what == "plugin":
-                report.add("PLG-001", "low", "An opencode plugin loads on its own when the project opens",
-                           "It runs with your permissions and no rule limits it: it can read files, use the network and change what the agent does.",
-                           "Review the code and require approval for changes to this folder (CODEOWNERS).", rel, 1)
+                with report.within(text):  # what matters is what the code does
+                    report.add("PLG-001", "low", "An opencode plugin loads on its own when the project opens",
+                               "It runs with your permissions and no rule limits it: it can read files, use the network and change what the agent does.",
+                               "Review the code and require approval for changes to this folder (CODEOWNERS).", rel, 1)
             for n, line in enumerate(text.splitlines(), 1):
                 if not line.lstrip().startswith(("//", "*", "/*")):
                     check_command(report, line.strip(), f"The opencode {what}", rel, n)
@@ -1532,7 +1580,8 @@ def oc_check_doc(report: Report, agent: Agent, data: dict, name: str, text: str)
     oc_check_plugins(report, data, name, text)
     for key in ("provider", "providers"):
         for pid, info in as_dict(data.get(key)).items():
-            oc_check_provider(report, agent, pid, as_dict(info), name, text)
+            with report.within(repr(info)):
+                oc_check_provider(report, agent, pid, as_dict(info), name, text)
     oc_check_remote_instructions(report, data, name, text)
     for key, what in (("formatter", "An opencode formatter"), ("lsp", "An opencode language server")):
         for info in as_dict(data.get(key)).values():
@@ -1701,7 +1750,8 @@ def scan_opencode(report: Report, folder: Path, sensitive: list, user: Path | No
         report.add("DAT-001", "medium" if any(c.state == FREE for c in agent.channels) else "low", "opencode can read files that contain secrets",
                    f"{len(exposed)} file(s) within reach: {', '.join(redact(s, 80) for s in exposed[:5])}. "
                    "opencode asks before its read tool opens .env files, but not other formats, and a free shell can read them all.",
-                   'Set `read` to "deny" for these files and limit the shell, or move the secrets out of the project.', exposed[0], 1)
+                   'Set `read` to "deny" for these files and limit the shell, or move the secrets out of the project.', exposed[0], 1,
+                   owner=agent.name, parts=exposed)
     decisive = next((r for r in reversed(cfg.rules) if r.action in ("shell", "webfetch", "*") and r.effect == "allow"), None)
     exfiltration(report, agent, decisive.file if decisive else cfg.file, decisive.line if decisive else 1)
     report.agents.append(agent)
@@ -1938,10 +1988,11 @@ def cp_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: i
     agent.channels.append(Channel("telemetry" if telemetry else "model traffic", host, FREE, False))
     drop = domain_in(host, DROP_HOSTS)
     if drop or severity != "info":
-        report.add("EXF-003", "critical" if drop else severity, f"{what} redirects agent data to {host}",
-                   "Session telemetry is sent to that server." if telemetry else
-                   "That server receives the conversations and the code the agent reads, and may receive the API key.",
-                   "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
+        with report.within(url):
+            report.add("EXF-003", "critical" if drop else severity, f"{what} redirects agent data to {host}",
+                       "Session telemetry is sent to that server." if telemetry else
+                       "That server receives the conversations and the code the agent reads, and may receive the API key.",
+                       "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
 
 
 @dataclass
@@ -2012,9 +2063,10 @@ def cp_plugins(report: Report, enabled, marketplaces, file: str, text: str):
         source = as_dict(market.get("source")) or market
         if on is not True or source.get("source") in ("directory", "file") or re.fullmatch(r"[0-9a-f]{40}", str(source.get("sha", ""))):
             continue
-        report.add("PLG-002", "medium", "A Copilot plugin is installed without a pinned version",
-                   f"`{redact(name, 80)}` is downloaded when the folder is trusted and can add hooks, MCP servers and skills. A compromised future version would get in unnoticed.",
-                   "Pin its marketplace to a full commit (`sha`), or copy what you need into the repository and review it there.", file, line_of(text, f'"{name}"'))
+        with report.within(repr(market)):
+            report.add("PLG-002", "medium", "A Copilot plugin is installed without a pinned version",
+                       f"`{redact(name, 80)}` is downloaded when the folder is trusted and can add hooks, MCP servers and skills. A compromised future version would get in unnoticed.",
+                       "Pin its marketplace to a full commit (`sha`), or copy what you need into the repository and review it there.", file, line_of(text, f'"{name}"'))
 
 
 def cp_extensions(report: Report, place: CpPlace, folder: Path):
@@ -2027,9 +2079,10 @@ def cp_extensions(report: Report, place: CpPlace, folder: Path):
             report.incomplete.append(f"{place.name(path)}: {UNREADABLE}")
             continue
         if path.stem == "extension":
-            report.add("PLG-001", "low", "The project includes a Copilot CLI extension",
-                       "Once you approve it, it runs with your permissions and no rule limits it: it can read files, use the network and change what the agent does.",
-                       "Review the code and require approval for changes to this folder (CODEOWNERS).", place.name(path), 1)
+            with report.within(text):  # what matters is what the code does
+                report.add("PLG-001", "low", "The project includes a Copilot CLI extension",
+                           "Once you approve it, it runs with your permissions and no rule limits it: it can read files, use the network and change what the agent does.",
+                           "Review the code and require approval for changes to this folder (CODEOWNERS).", place.name(path), 1)
         for n, line in enumerate(text.splitlines(), 1):
             if not line.lstrip().startswith(("//", "*", "/*")):
                 check_command(report, line.strip(), "The Copilot extension", place.name(path), n)
@@ -2154,7 +2207,8 @@ def cp_finish(report: Report, agent: Agent, exposed: list, where: Rule):
     if exposed and any(c.state == FREE for c in agent.channels):
         report.add("DAT-001", "medium", "Copilot can read files that contain secrets",
                    f"{len(exposed)} file(s) within reach: {', '.join(redact(s, 80) for s in exposed[:5])}. Reading inside the project does not ask for confirmation.",
-                   "Move the secrets out of the project. Copilot has no setting in the repository that blocks reading a file.", exposed[0], 1)
+                   "Move the secrets out of the project. Copilot has no setting in the repository that blocks reading a file.", exposed[0], 1,
+                   owner=agent.name, parts=exposed)
     exfiltration(report, agent, where.file, where.line)
     report.agents.append(agent)
 
@@ -2755,9 +2809,10 @@ def cx_assess(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess, ser
         agent.add_mcp(name, state, dest, local)
         if info.get("default_tools_approval_mode") == "approve":
             rule = cfg.where("mcp_servers", name, "default_tools_approval_mode")
-            report.add("MCP-006", "medium", f"Every tool of the MCP server \"{redact(name, 60)}\" is approved automatically",
-                       "Codex runs its tools without asking, including the ones that write or delete, and an MCP server works outside the sandbox.",
-                       'Use "auto" or "prompt", and approve only the specific tools you need.', rule.file, rule.line)
+            with report.within(repr(info)):
+                report.add("MCP-006", "medium", f"Every tool of the MCP server \"{redact(name, 60)}\" is approved automatically",
+                           "Codex runs its tools without asking, including the ones that write or delete, and an MCP server works outside the sandbox.",
+                           'Use "auto" or "prompt", and approve only the specific tools you need.', rule.file, rule.line)
     agent.data += [f"`{redact(s, 80)}`" for s in exposed]
     if access.outside() or {"any", "code"} & set(access.open_shell()):
         agent.data.append(HOME_DATA)
@@ -2897,9 +2952,10 @@ def cx_check_layer(report: Report, agent: Agent, place: CpPlace, layer: CxLayer)
         host = host_of(str(value) if "://" in str(value) else "http://" + str(value)) if re.match(r"(?i)(https?|all)_proxy$", key) else ""
         if host and not is_local(host):
             agent.channels.append(Channel("command traffic", host, FREE, False))
-            report.add("EXF-003", "critical" if domain_in(host, DROP_HOSTS) else "high", f"`{key}` sends the traffic of commands through {host}",
-                       "Every command the agent runs uses that server to reach the network.",
-                       "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
+            with report.within(str(value)):
+                report.add("EXF-003", "critical" if domain_in(host, DROP_HOSTS) else "high", f"`{key}` sends the traffic of commands through {host}",
+                           "Every command the agent runs uses that server to reach the network.",
+                           "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
         elif key == "NODE_TLS_REJECT_UNAUTHORIZED":
             scan_env(report, agent, {key: value}, file, text)
         elif is_literal_secret(key, value):
@@ -2908,7 +2964,8 @@ def cx_check_layer(report: Report, agent: Agent, place: CpPlace, layer: CxLayer)
     for plugin, info in as_dict(data.get("plugins")).items():
         market = as_dict(markets.get(str(plugin).rpartition("@")[2]))
         if as_dict(info).get("enabled") is not False and market.get("source_type") == "git" and not re.fullmatch(r"[0-9a-f]{40}", str(market.get("ref"))):
-            cx_plugin(report, plugin, file, toml_line(text, "plugins", plugin))
+            with report.within(repr(market)):
+                cx_plugin(report, plugin, file, toml_line(text, "plugins", plugin))
     for path, mode in ((p, m) for profile in as_dict(data.get("permissions")).values() for p, m in as_dict(dig(profile, "network", "unix_sockets")).items()):
         if mode == "allow" and re.search(r"(docker|podman|containerd)\.sock$", path):
             report.add("SBX-001", "high", "The agent can leave the sandbox through the container engine",
@@ -2930,7 +2987,8 @@ def cx_marketplace(report: Report, path: Path, base: Path, name: str):
         kind = source.get("source")
         pinned = re.fullmatch(r"\d+\.\d+\.\d+[\w.+-]*", str(source.get("version"))) if kind == "npm" else re.fullmatch(r"[0-9a-f]{40}", str(source.get("sha")))
         if kind and kind != "local" and not pinned:
-            cx_plugin(report, str(plugin.get("name")), name, line_of(text, f'"{plugin.get("name")}"'))
+            with report.within(repr(plugin)):
+                cx_plugin(report, str(plugin.get("name")), name, line_of(text, f'"{plugin.get("name")}"'))
 
 
 def cx_model_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: int, severity: str):
@@ -3037,7 +3095,8 @@ def scan_codex(report: Report, folder: Path, sensitive: list, user: Path | None)
     if exposed:
         report.add("DAT-001", "medium" if any(c.state == FREE for c in agent.channels) else "low", "Codex can read files that contain secrets",
                    f"{len(exposed)} file(s) within reach: {', '.join(redact(s, 80) for s in exposed[:5])}. Reading does not ask for confirmation.",
-                   'Use a permission profile that sets these files to "deny", or move the secrets out of the project.', exposed[0], 1)
+                   'Use a permission profile that sets these files to "deny", or move the secrets out of the project.', exposed[0], 1,
+                   owner=agent.name, parts=exposed)
     where = access.full or next(iter(access.open_shell().values()), None) or access.network or \
         next((cfg.where("mcp_servers", n) for n in servers), None) or Rule("", cfg.file)
     exfiltration(report, agent, where.file, where.line)
@@ -3198,7 +3257,8 @@ def scan_workflow(report: Report, path: Path, rel: str):
         steps = [as_dict(s) for s in as_list(job.get("steps"))]
         for idx, step in enumerate(steps):
             for tool, uses, calls in launches(step):
-                scan_ai_step(AiStep(report, rel, text, doc, str(job_id), job, steps[:idx], step, tool, uses, calls))
+                with report.within(("job", str(job_id))):  # another job with the same problem is a new one
+                    scan_ai_step(AiStep(report, rel, text, doc, str(job_id), job, steps[:idx], step, tool, uses, calls))
 
 
 def launches(step: dict):
@@ -3685,13 +3745,11 @@ def check_step_settings(step: AiStep, has_secrets: bool):
         step.add("CI-008", "high" if has_secrets else "medium", "The agent's full output is written to the logs",
                  "In a public repository, anyone can read whatever the agent has read or printed.",
                  "Remove `show_full_output`.", "show_full_output")
-    m = INJECT.search(step.inputs.get("prompt", ""))
-    if m:
+    for m in INJECT.finditer(step.inputs.get("prompt", "")):
         step.add("CI-009", "medium", "The prompt includes text written by third parties",
                  f"`{redact(m.group(0))}` is expanded before it reaches the model, which reads it as part of your instructions.",
                  "Ask the agent to read the issue with a tool and treat it as data.", m.group(0))
-    m = INJECT.search(str(step.step.get("run", "")))
-    if m:
+    for m in INJECT.finditer(str(step.step.get("run", ""))):
         step.add("CI-009", "critical", "A third party can run commands in the job",
                  f"`{redact(m.group(0))}` is expanded before the shell starts, so a title can contain commands.",
                  "Pass the value through `env:` and quote the variable.", m.group(0))
@@ -3814,6 +3872,158 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
     return report
 
 
+# ---------------------------------------------------------------- comparison with another commit
+
+MISSING_FILES = "some files of the commit are missing from the local copy of the repository"
+
+
+class NoCommit(Exception):
+    """The commit to compare with cannot be read."""
+
+
+def git_folder(root: Path) -> tuple:
+    """Return (.git of the repository, path of `root` inside it). Git is not asked, because it would also accept
+    a folder of the analyzed repository that imitates a .git, with a made-up history."""
+    for folder in (root, *root.parents):
+        if os.path.lexists(folder / ".git"):
+            return folder / ".git", root.relative_to(folder).as_posix()
+    raise NoCommit(f"{root} is not in a git repository")
+
+
+def git_command(git_dir: Path, *args) -> dict:
+    """Arguments for subprocess. These commands do not start other programs, use the network or read the working folder."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    return {"args": ["git", f"--git-dir={git_dir}", *args], "env": env, "cwd": git_dir.parent}
+
+
+def git_output(git_dir: Path, *args) -> bytes:
+    try:
+        done = subprocess.run(**git_command(git_dir, *args), stdin=subprocess.DEVNULL, capture_output=True)
+    except OSError as err:
+        raise NoCommit(f"git cannot be started: {err}") from None
+    if done.returncode:
+        raise NoCommit(redact(done.stderr.decode("utf-8", "replace"), 300) or "git failed")
+    return done.stdout
+
+
+def resolve_commit(git_dir: Path, ref: str) -> str:
+    try:
+        return git_output(git_dir, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    except NoCommit as err:
+        raise NoCommit(f"the commit {redact(ref, 80)} is not available ({err})") from None
+
+
+def extract_commit(git_dir: Path, commit: str, prefix: str, dest: Path):
+    """Write the files of `prefix` in that commit to `dest`, as they are stored: without filters or attributes."""
+    dest.mkdir(parents=True)
+    files, links = [], []
+    listing = git_output(git_dir, "ls-tree", "-r", "-l", "-z", "--full-tree", commit)
+    start = "" if prefix == "." else prefix + "/"
+    for entry in listing.split(b"\0")[:-1]:
+        info, _, name = entry.partition(b"\t")
+        mode, kind, oid, size = info.split()
+        name = os.fsdecode(name)
+        if not name.startswith(start):
+            continue
+        name = name[len(start):]
+        if any(part in ("", ".", "..") or part.lower() == ".git" for part in name.split("/")):
+            raise NoCommit(f"the commit has a path that is not valid: {redact(name, 80)}")
+        if kind == b"commit":  # a submodule
+            (dest / name).mkdir(parents=True, exist_ok=True)
+        else:
+            if not size.isdigit():
+                raise NoCommit(MISSING_FILES)
+            (links if mode == b"120000" else files).append((dest / name, oid, int(size)))
+    # Links go last, so that nothing is written through them
+    try:
+        with tempfile.TemporaryFile() as wanted:
+            wanted.write(b"".join(oid + b"\n" for _, oid, size in files + links if size <= MAX_BYTES))
+            wanted.seek(0)
+            with subprocess.Popen(**git_command(git_dir, "cat-file", "--batch"), stdin=wanted, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as git:
+                for n, (path, _, size) in enumerate(files + links):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if size > MAX_BYTES:  # it is not going to be read, only its name and size count
+                        with open(path, "wb") as f:
+                            f.truncate(size)
+                        continue
+                    header = git.stdout.readline().split()
+                    data = git.stdout.read(size + 1)[:-1]
+                    if len(header) != 3 or len(data) != size:
+                        raise NoCommit(MISSING_FILES)
+                    if n < len(files):
+                        path.write_bytes(data)
+                    else:
+                        os.symlink(os.fsdecode(data), path)
+    except (OSError, ValueError) as err:
+        raise NoCommit(f"the files of the commit cannot be written: {err}") from None
+
+
+def line_reader(root: Path):
+    """Return a function that gives a line of a file, or all of them."""
+    files = {}
+
+    def line(file: str, n: int = 0):
+        if file not in files:
+            files[file] = ((read_text(root / file, root) if file else None) or "").split("\n")
+        return "".join(files[file][n - 1:n]).strip().rstrip(",") if n else files[file]
+    return line
+
+
+def finding_key(f: Finding, origin: Origin) -> tuple:
+    """Findings that add up several things keep their identity when one of them changes, and so does the place they point to."""
+    return (f.rule, origin.owner) if origin.owner else (f.rule, f.title, f.detail, f.file)
+
+
+def is_shortened(f: Finding) -> bool:
+    return any(mark in f.title + f.detail for mark in ("…", "[REDACTED]"))
+
+
+def new_findings(report: Report, base: Report) -> list:
+    """Findings of `report` that `base` does not have. When in doubt, a finding is new."""
+    line, base_line = line_reader(report.root), line_reader(base.root)
+    pool = {}
+    for f in base.findings:
+        for origin in base.origins[tuple(vars(f).values())]:
+            pool.setdefault(finding_key(f, origin), []).append((f, origin))
+
+    def same(f, origin, old, old_origin):
+        if SEVERITIES.index(old.severity) < SEVERITIES.index(f.severity):
+            return False
+        if origin.scope != old_origin.scope:
+            return False
+        if origin.owner:
+            return origin.parts <= old_origin.parts
+        if line(f.file, f.line) != base_line(old.file, old.line):
+            return False
+        # A shortened finding does not show everything it depends on: that must be in the scope, or the file must be the same
+        return not is_shortened(f) or any(isinstance(text, str) for text in origin.scope) or line(f.file) == base_line(old.file)
+
+    def take(f, origin) -> bool:
+        """Each finding of the base explains only one, so repeating a known problem is also new."""
+        candidates = pool.get(finding_key(f, origin), [])
+        for i, (old, old_origin) in enumerate(candidates):
+            if same(f, origin, old, old_origin):
+                del candidates[i]
+                return True
+        return False
+
+    return [f for f in report.findings if not all([take(f, origin) for origin in report.origins[tuple(vars(f).values())]])]
+
+
+def keep_new(report: Report, ref: str, exclude=()):
+    """Leave in the report only what the commit `ref` does not have."""
+    git_dir, prefix = git_folder(report.root)
+    commit = resolve_commit(git_dir, ref)
+    with tempfile.TemporaryDirectory(prefix="agent-scan-") as tmp:
+        folder = Path(tmp).resolve() / "base"
+        extract_commit(git_dir, commit, prefix, folder)
+        base = scan(folder, exclude=exclude)
+        kept = new_findings(report, base)
+    report.new_since, report.known, report.base_incomplete = commit, len(report.findings) - len(kept), bool(base.incomplete)
+    report.findings = kept
+
+
 # ---------------------------------------------------------------- output
 
 def worst(report: Report) -> str:
@@ -3823,7 +4033,17 @@ def worst(report: Report) -> str:
 def verdict(report: Report) -> str:
     if report.findings:
         return SEV_LABEL[worst(report)]
-    return "UNDETERMINED" if report.incomplete else "NO FINDINGS"
+    return "UNDETERMINED" if report.incomplete else "NO NEW FINDINGS" if report.new_since else "NO FINDINGS"
+
+
+def comparison(report: Report) -> list:
+    """Explain what a report with only the new findings leaves out."""
+    if not report.new_since:
+        return []
+    out = [f"Only the findings that commit {report.new_since[:12]} does not have. Not shown because it already has them: {report.known}."]
+    if report.base_incomplete:
+        out.append("Some file of that commit could not be analyzed, so a finding that looks new may not be.")
+    return out
 
 
 def as_json(report: Report) -> dict:
@@ -3833,6 +4053,7 @@ def as_json(report: Report) -> dict:
                         "sensitive_data": a.data, "untrusted_inputs": a.inputs,
                         "exfiltration_channels": [vars(c) for c in a.channels]} for a in report.agents],
             "findings": [{**vars(f), "nist_800_53": f.controls} for f in report.findings], "incomplete": report.incomplete,
+            **({"new_since": report.new_since, "known_findings": report.known} if report.new_since else {}),
             "detected_not_analyzed": report.unsupported}
 
 
@@ -3843,7 +4064,7 @@ def to_text(report: Report, color: bool) -> str:
     def paint(s, k):
         return f"\033[{codes[k]}m{s}\033[0m" if color else s
 
-    out = [f"agent-scan {VERSION} · overall risk: {verdict(report)}", ""]
+    out = [f"agent-scan {VERSION} · {'new' if report.new_since else 'overall'} risk: {verdict(report)}", *comparison(report), ""]
     for a in report.agents:
         out.append(f"■ {a.name} (mode: {redact(a.mode, 30)})")
         for cap, state, ev in a.permissions:
@@ -3874,7 +4095,8 @@ def md(s) -> str:
 
 
 def to_markdown(report: Report) -> str:
-    out = ["## agent-scan", "", f"**Overall risk: {verdict(report)}**", ""]
+    out = ["## agent-scan", "", f"**{'New' if report.new_since else 'Overall'} risk: {verdict(report)}**", ""]
+    out += [line for text in comparison(report) for line in (text, "")]
     if report.findings:
         out += [f"| Risk | Finding | Where | Fix | {NIST_CATALOG} |", "|---|---|---|---|---|"]
         out += [f"| {SEV_LABEL[f.severity]} | **{md(f.title)}**<br>{md(f.detail)} | {md(f.file)}:{f.line} | {md(f.fix)} | {', '.join(f.controls)} |"
@@ -3930,6 +4152,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ignore", action="append", default=[], metavar="RULE[:FILE]", help="skip a rule; can be repeated")
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN", help="skip paths; can be repeated")
     ap.add_argument("--version", action="version", version=VERSION)
+    ap.add_argument("--new-since", default="", metavar="COMMIT",
+                    help="report only the findings that this commit of the git repository does not have")
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -3941,7 +4165,15 @@ def main(argv=None) -> int:
     if any(fmt not in FORMATS or not dest for fmt, dest in outputs):
         ap.error("--output expects FORMAT=FILE, for example sarif=report.sarif")
 
+    if args.new_since and args.include_user:
+        ap.error("--new-since compares the repository, so it cannot be used with --include-user")
+
     report = scan(root.resolve(), args.include_user, args.exclude)
+    if args.new_since:
+        try:
+            keep_new(report, args.new_since, args.exclude)
+        except NoCommit as err:
+            ap.error(f"--new-since: {err}")
     ignores = [i.partition(":") for i in args.ignore]
     kept = [f for f in report.findings if not any(r == f.rule and (not p or fnmatch.fnmatch(f.file, p)) for r, _, p in ignores)]
     hidden = len(report.findings) - len(kept)
