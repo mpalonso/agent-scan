@@ -1,6 +1,6 @@
 {
   "permissions": {
-    "allow": ["Shell(npm:test)", "Write(src/**)"],
-    "deny": ["Read(.env*)"]
+    "allow": ["Shell(npm:test)"],
+    "deny": ["Read(**/.env*)"]
   }
 }

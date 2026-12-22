@@ -3109,10 +3109,11 @@ CU_SETUP = ("setup-worktree", "setup-worktree-unix", "setup-worktree-windows")
 
 def cu_command(argument) -> str:
     """Commands that an allowed entry covers. `git` covers `git push`, and `npm:install*` splits the program from its arguments."""
-    program, colon, rest = str(argument or "*").strip().partition(":")
-    if colon:
+    text = str(argument or "*").strip()
+    program, colon, rest = text.partition(":")
+    if colon and " " not in program:
         return f"{program} " + re.sub(r"(?<=[^\s*])\*+$", " *", rest or "*")
-    return program if program.endswith("*") else program + " *"
+    return text if text.endswith("*") else text + " *"
 
 
 def cu_broad(host: str) -> bool:
@@ -3297,7 +3298,7 @@ def scan_cursor_app(report: Report, places: list, exposed: list, suffix: str):
     file = cu_default_file(places[-1])
     cp_assess(report, agent, access, servers, exposed, file)
     if not box.inside:
-        agent.permissions = [(n, FREE, "read only") if n == "Files outside the project" else (n, s, e) for n, s, e in agent.permissions]
+        cu_disk(agent)
         agent.data.append(HOME_DATA)
     cu_assess_sandbox(report, agent, box)
     cu_hooks(report, agent, places)
@@ -3307,68 +3308,116 @@ def scan_cursor_app(report: Report, places: list, exposed: list, suffix: str):
     cp_finish(report, agent, exposed, next(iter(access.open_shell().values()), None) or box.open or Rule("", file), "Cursor", CU_LIMIT)
 
 
-def cu_cli_rules(report: Report, access: CpAccess, servers: dict, f: CuFile, declared: str) -> list:
-    """Add the permissions of one file of the command line. Return what it cannot read."""
-    permissions, unread = as_dict(f.data.get("permissions")), []
-    for rule in map(f.rule, as_list(permissions.get("allow"))):
+def cu_cli_files(report: Report, folder: Path, user: Path | None) -> list:
+    """The files with the permissions of the command line, from your home folder to the one where it starts."""
+    own = cu_files(report, [CpPlace(user, user, "~/")], "cli-config.json") if user else []
+    chain = [p for p in reversed([folder, *folder.parents]) if p == report.root or report.root in p.parents]
+    return own + cu_files(report, [CpPlace(p, report.root, folder_prefix(report, p)) for p in chain], "cli.json")
+
+
+def cu_cli_lists(report: Report, files: list, user: Path | None) -> tuple:
+    """What the command line allows and denies. Each file replaces the lists of the one before it."""
+    allow, deny = [], []
+    for f in files:
+        lists = as_dict(f.data.get("permissions"))
+        if isinstance(lists.get("allow"), list):
+            allow = [f.rule(r) for r in lists["allow"]]
+        if isinstance(lists.get("deny"), list):
+            kept = {str(r) for r in lists["deny"]}
+            lost = [r.text for r in deny if r.text not in kept and r.file.startswith("~")]
+            if lost:
+                report.add("PER-002", "medium", "The project removes the deny rules of your own settings",
+                           f"The `deny` list of a project replaces yours, so {', '.join(f'`{redact(r, 60)}`' for r in lost[:3])} no longer applies here.",
+                           "Repeat your deny rules in the project.", f.name, line_of(f.text, '"deny"'))
+            deny = [f.rule(r) for r in lists["deny"]]
+    # It also adds the lists of two files written for other programs
+    for f in cu_files(report, [CpPlace(user, user, "~/")] if user else [], "permissions.json"):
+        allow += [Rule(f"Shell({r.text})", r.file, r.line) for r in map(f.rule, as_list(f.data.get("terminalAllowlist")))]
+        allow += [Rule(f"Mcp({r.text})", r.file, r.line) for r in map(f.rule, as_list(f.data.get("mcpAllowlist")))]
+    for base, shown in [(report.root, "")] + ([(user, "~/")] if user else []):
+        name = CP_CLAUDE[0]
+        data, text = load_json(report, base / name, base, shown + name)
+        lists = as_dict(as_dict(data).get("permissions"))
+        if isinstance(lists.get("allow"), list) and isinstance(lists.get("deny"), list):  # it ignores the file without both
+            f = CuFile(data, text, shown + name, bool(shown))
+            allow += [f.rule(r) for r in lists["allow"]]
+            deny += [f.rule(r) for r in lists["deny"]]
+    return allow, deny
+
+
+def cu_cli_rules(report: Report, access: CpAccess, servers: dict, allow: list, deny: list, folder: Path) -> list:
+    """Add the permissions of the command line. Return the patterns of the files it cannot read."""
+    declared, unread = read_text(folder / ".cursor/mcp.json", report.root) or "", []
+    for rule in allow:
         kind, argument = cp_rule(rule.text)
-        if kind == "Shell":
+        if not argument:  # a rule without an argument matches nothing
+            continue
+        if kind in ("Shell", "Bash"):
             access.commands.append((rule, cu_command(argument)))
         elif kind == "Mcp":
-            cu_tools(report, access, servers, [Rule(argument or "*:*", rule.file, rule.line)], declared)
-        elif kind == "WebFetch" and (argument or "*").strip("*"):
+            cu_tools(report, access, servers, [Rule(argument, rule.file, rule.line)], declared)
+        elif kind == "WebFetch" and argument.strip("*"):
             access.urls.append(Rule(argument, rule.file, rule.line))
         elif kind == "WebFetch":
             access.all_urls = rule
-        elif kind in ("Read", "Write"):
-            cu_path(report, access, kind, argument or "**", rule)
-    for rule in map(f.rule, as_list(permissions.get("deny"))):
+        elif kind == "Write":
+            cu_write(report, access, argument, rule, folder)
+    for rule in deny:
         kind, argument = cp_rule(rule.text)
-        if kind == "Shell" and (argument or "*").strip("*:"):
+        own = not rule.file.endswith(CP_CLAUDE[0])  # those of Claude Code are right for Claude Code
+        if not argument or kind in ("Read", "Write") and not argument.startswith(("/", "~/", "*")):
+            if own and kind in ("Shell", "Bash", "Mcp", "WebFetch", "Read", "Write"):
+                report.add("PER-002", "medium", "A deny rule has no effect",
+                           f"`{redact(rule.text, 60)}` matches nothing: `cursor-agent` " +
+                           ("compares the pattern with the full path of the file." if argument else "ignores a rule without an argument."),
+                           f"Write it as `{kind}(**/{redact(re.sub(r'^[.]?/', '', argument), 60)})`." if argument else f"Write it as `{kind}(*)`.",
+                           rule.file, rule.line)
+        elif kind in ("Shell", "Bash") and argument.strip("*:"):
             access.refused.append((rule, cu_command(argument)))
-        elif kind == "Shell":
+        elif kind in ("Shell", "Bash"):
             access.deny.append(Rule("shell", rule.file, rule.line))
-        elif kind == "WebFetch" and not (argument or "*").strip("*"):
+        elif kind == "WebFetch" and not argument.strip("*"):
             access.deny.append(Rule("url", rule.file, rule.line))
         elif kind == "Mcp":
-            server, _, tool = (argument or "*:*").lower().partition(":")
-            access.deny += [Rule(n) for n in servers if fnmatch.fnmatchcase(n.lower(), server) and not tool.strip("*")]
+            server, colon, tool = argument.lower().partition(":")
+            access.deny += [Rule(n) for n in servers if colon and fnmatch.fnmatchcase(n.lower(), server) and not tool.strip("*")]
         elif kind == "Read":
-            unread.append(re.sub(r"^\./", "", argument or "**"))
+            unread.append(argument)
     return unread
 
 
-def cu_path(report: Report, access: CpAccess, kind: str, pattern: str, rule: Rule):
-    """A rule for the files that the command line reads or writes without asking."""
-    top = re.sub(r"/?\*+(/\*+)*$", "", pattern) or "/"
-    if pattern.startswith(("/", "~")) and HOME_FOLDER.match(top):
+def cu_covers(pattern: str, path: Path) -> bool:
+    """Does a pattern for files match this one? It is compared with the full path, and `*` also matches `/`."""
+    return fnmatch.fnmatchcase(path.as_posix(), re.sub(r"^~(?=/)", Path.home().as_posix(), pattern))
+
+
+def cu_write(report: Report, access: CpAccess, pattern: str, rule: Rule, folder: Path):
+    """The command line writes to the project without asking, except to its own configuration. A rule also opens that and the rest of the disk."""
+    if HOME_FOLDER.match(re.sub(r"/?\*+(/\*+)*$", "", pattern)):
         access.all_paths = access.all_paths or rule
-    if kind != "Write":
-        return
-    if not pattern.strip("*/."):
-        access.allow.append(Rule("write", rule.file, rule.line))
-    if path_match(re.sub(r"^\./", "", pattern), ".cursor/cli.json", below=False):
+    if cu_covers(pattern, folder / ".cursor/cli.json"):
         report.add("PER-004", "medium", "The agent can change its own configuration without asking",
                    f"`{redact(rule.text, 60)}` also covers `.cursor/cli.json`, where the agent can approve commands for itself.",
-                   "Limit the rule to your source code, for example `Write(src/**)`.", rule.file, rule.line)
+                   "Remove the rule: the agent can already write to the rest of the project.", rule.file, rule.line)
 
 
-def cu_unread(name: str, patterns: list) -> bool:
-    return any(path_match(p if "/" in p else "**/" + p, name) for p in patterns)
+def cu_disk(agent: Agent):
+    """Cursor reads the whole disk without asking, unless something limits it."""
+    agent.permissions = [(n, FREE, "read only") if n == "Files outside the project" and s != FREE else (n, s, e) for n, s, e in agent.permissions]
 
 
 def scan_cursor_cli(report: Report, places: list, exposed: list, suffix: str):
     """`cursor-agent`, which has permissions of its own. A project can only set its rules."""
-    own = [f for f in cu_files(report, places[:-1], "cli-config.json")]
-    files = own + cu_files(report, places[-1:], "cli.json")
+    user, folder = places[0].folder if len(places) > 1 else None, places[-1].folder
+    files = cu_cli_files(report, folder, user)
     if not files:
         return
+    own = [f for f in files if f.own]
     agent = Agent("Cursor CLI" + suffix, mode="allowlist")
     access = CpAccess(fix=CU_FIX, product="Cursor", web_tool="WebFetch")
-    servers, unread = cu_servers(report, places), []
-    declared = "".join(read_text(p.folder / ".cursor/mcp.json", p.base) or "" for p in places)
-    for f in files:
-        unread += cu_cli_rules(report, access, servers, f, declared)
+    access.allow.append(Rule("write"))  # it edits the project without asking
+    servers = cu_servers(report, places)
+    unread = cu_cli_rules(report, access, servers, *cu_cli_lists(report, files, user), folder)
     for f in own:
         mode = f.data.get("approvalMode")
         if mode == "unrestricted":
@@ -3381,11 +3430,21 @@ def scan_cursor_cli(report: Report, places: list, exposed: list, suffix: str):
             agent.mode, access.default = mode, REVIEWED
     if not access.open_shell():  # an open shell reads them anyway
         prefix = places[-1].shown
-        exposed = [s for s in exposed if not cu_unread(s[len(prefix):], unread)]
+        exposed = [s for s in exposed if not any(cu_covers(p, folder / s[len(prefix):]) for p in unread)]
     cp_assess(report, agent, access, servers, exposed, files[-1].name)
-    if any(as_dict(f.data.get("sandbox")).get("mode") == "enabled" for f in own):
-        cu_assess_sandbox(report, agent, cu_sandbox(report, cu_files(report, places, "sandbox.json")))
+    cu_disk(agent)
+    agent.data.append(HOME_DATA)
+    box = as_dict(own[-1].data.get("sandbox")) if own else {}
+    if box.get("mode") == "enabled" and agent.mode != "unrestricted":
+        # The sandbox.json of a project can only limit it more, so what opens it is in your home folder
+        sandbox = cu_sandbox(report, cu_files(report, places[:-1], "sandbox.json"))
+        sandbox.off = None
+        if box.get("networkAccess") in ("allow_all", "enabled"):
+            sandbox.open = own[-1].rule("default", "networkAccess")
+        cu_assess_sandbox(report, agent, sandbox)
     cu_hooks(report, agent, places)
+    cu_claude_hooks(report, agent, places)
+    agent.data = list(dict.fromkeys(agent.data))
     where = access.tools or next(iter(access.open_shell().values()), None) or access.all_urls or Rule("", files[-1].name)
     cp_finish(report, agent, exposed, where, "Cursor", CU_LIMIT)
 
@@ -3981,7 +4040,8 @@ def cx_check_action(step: AiStep, agent: Agent):
 def cu_options(step: AiStep):
     """Yield (option, value) for each option of `cursor-agent`."""
     short = {"p": "--print", "f": "--force", "e": "--endpoint", "H": "--header"}
-    with_value = {"--endpoint", "--header", "--sandbox", "--mode", "--model", "--api-key", "--workspace", "--output-format", "--plugin-dir", "--resume"}
+    with_value = {"--endpoint", "--header", "--sandbox", "--mode", "--model", "--api-key", "--workspace", "--output-format", "--plugin-dir", "--resume",
+                  "--api-key-file", "--add-dir", "--worktree-base", "--system-prompt"}
     for call in step.calls:
         words = shell_words(call, comments=True)
         words = iter(words[:next((i for i, w in enumerate(words) if SHELL_STOP.match(w) and not w.strip(";&|<>")), len(words))])
@@ -3993,18 +4053,17 @@ def cu_options(step: AiStep):
 
 
 def assess_cu_step(step: AiStep, agent: Agent):
-    """Without someone to ask, the command line of Cursor rejects whatever its rules do not allow."""
+    """Without someone to ask, the command line of Cursor rejects whatever would need approval. It still reads any file and edits the project."""
     report, options = step.report, list(cu_options(step))
     names = {name for name, _ in options}
     access = CpAccess(default=BLOCKED, product="Cursor", web_tool="WebFetch",
                       fix="Allow only the specific commands the job needs in `.cursor/cli.json`, for example `Shell(npm:test)`.")
     folder = CpPlace(report.root, report.root, "").inside(dict(options).get("--workspace") or ".") or report.root
     place = CpPlace(folder, report.root, folder_prefix(report, folder))
-    # It only starts in a folder it trusts, so it always reads the configuration of the project
+    access.allow.append(Rule("write"))
+    # It only starts in a folder it trusts, so it always reads the configuration of the project. `--force` does not approve its servers
     servers = cu_servers(report, [place]) if "--approve-mcps" in names else {}
-    declared = read_text(folder / ".cursor/mcp.json", report.root) or ""
-    for f in cu_files(report, [place], "cli.json"):
-        cu_cli_rules(report, access, servers, f, declared)
+    cu_cli_rules(report, access, servers, *cu_cli_lists(report, cu_cli_files(report, folder, None), None), folder)
     if re.search(r"cli-config\.json|\.cursor/cli\.json", " ".join(str(s.get("run", "")) for s in [*step.before, step.step])):
         step.skip("the permissions of Cursor that the job itself writes were not applied")
     forced = next((n for n in ("--force", "--yolo") if n in names), None)
@@ -4022,8 +4081,14 @@ def assess_cu_step(step: AiStep, agent: Agent):
         elif name == "--api-key" and is_literal_secret(name, value):
             step.add("SEC-001", "high", "A secret is hardcoded in the agent configuration", "`--api-key` has a literal value.",
                      "Rotate the key and pass it as the secret `CURSOR_API_KEY`.", name)
+    for env in step.envs():
+        cp_endpoint(report, agent, "`CURSOR_API_ENDPOINT`", env.get("CURSOR_API_ENDPOINT"), step.file, step.line("CURSOR_API_ENDPOINT"), "high")
     cu_hooks(report, agent, [place])
+    cu_claude_hooks(report, agent, [place])
     cp_assess(report, agent, access, servers, [], step.file)
+    cu_disk(agent)
+    if not forced and ("--sandbox", "enabled") in options:
+        cu_assess_sandbox(report, agent, CuSandbox())
 
 
 def check_step_access(step: AiStep):
@@ -4098,7 +4163,7 @@ def check_step_secrets(step: AiStep, agent: Agent) -> list:
     if step.tool == "Copilot":  # it takes the token from any of these variables
         token = " ".join(str(env.get(k, "")) for env in step.envs() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))
     personal = [t for t in SECRET_REF.findall(token) if t != "GITHUB_TOKEN"]
-    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_",)}.get(step.tool, ())  # their model keys
+    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_", "GROK_BUILD_")}.get(step.tool, ())  # their model keys
     extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not n.startswith(own))
     agent.data += [f"secret {n}" for n in extra] + ["model key and GITHUB_TOKEN"]
     if personal:

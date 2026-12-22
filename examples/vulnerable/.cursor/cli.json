@@ -1,6 +1,6 @@
 {
   "permissions": {
     "allow": ["Shell(*)", "Write(**)", "WebFetch(*)"],
-    "deny": ["Shell(curl)"]
+    "deny": ["Shell(curl)", "Read(.env*)"]
   }
 }

@@ -999,11 +999,55 @@ class Cursor(Base):
         for allow, deny, rules in ((["Shell(ls)", "Shell(npm:test)", "Read(src/**)", "Write(src/**)", "WebFetch(docs.example.com)"], [], {}),
                                    (["Shell(git)"], [], {"PER-001": "high", "EXF-001": "high"}), (["Shell(curl:*)"], ["Shell(curl)"], {}),
                                    (["Shell(*)"], ["Shell(curl)"], {"PER-001": "high", "PER-002": "medium", "EXF-001": "high"}), (["Shell(*)"], ["Shell(*)"], {}),
-                                   (["WebFetch(*)"], [], {"PER-003": "medium", "EXF-001": "critical"}), (["WebFetch(*)"], ["Read(.env*)"], {"PER-003": "medium"}),
-                                   (["Write(**)"], [], {"PER-004": "medium"}), (["Read(~/**)"], [], {"PER-006": "medium"}), (["Read(/home/me/.ssh/**)"], [], {})):
+                                   (["WebFetch(*)"], [], {"PER-003": "medium", "EXF-001": "critical"}), (["WebFetch", "Shell", "shell(curl)"], [], {}), (["Bash(curl:*)"], [], {"PER-001": "high", "EXF-001": "high"}),
+                                   (["Write(**)"], [], {"PER-004": "medium", "PER-006": "medium"}), (["Write(**/.cursor/**)"], [], {"PER-004": "medium"}),
+                                   (["Write(.cursor/**)"], [], {}), (["Read(~/**)"], [], {})):
             with self.subTest((allow, deny)):
                 self.cursor("cli.json", {"permissions": {"allow": allow, "deny": deny}})
                 self.assertEqual({k: v for k, v in self.rules().items() if k != "DAT-001"}, rules)
+
+    def test_cli_defaults(self):
+        self.cursor("cli.json", {"permissions": {"allow": [], "deny": []}})
+        states = {p[0]: p[1] for p in self.agent(name="Cursor CLI").permissions}
+        self.assertEqual(states, {"Run commands": a.ASKS, "Write files": a.FREE, "Read web pages (WebFetch)": a.ASKS, "Files outside the project": a.FREE})
+
+    def test_cli_compares_patterns_with_the_full_path(self):
+        self.put(".env", "A=1")
+        for deny, works in (("Read(**/.env*)", True), ("Read(*.env)", True), ("Read(.env*)", False), ("Read(./.env)", False), ("Read", False)):
+            with self.subTest(deny):
+                self.cursor("cli.json", {"permissions": {"allow": ["WebFetch(*)"], "deny": [deny]}})
+                r = self.scan()
+                self.assertEqual(("PER-002" in self.rules(r), "`.env`" in self.agent(r, "Cursor CLI").data), (not works, not works))
+
+    def test_cli_files_replace_the_lists_before_them(self):
+        self.cursor("cli-config.json", {"permissions": {"allow": ["Shell(curl)"], "deny": ["Shell(rm)"]}}, self.home())
+        self.cursor("cli.json", {"permissions": {"allow": ["Shell(ls)"], "deny": []}})
+        self.assertEqual(self.rules(self.scan(include_user=True, home=self.home())), {"PER-002": "medium"})
+        self.cursor("cli.json", {"permissions": {"allow": ["Shell(ls)"], "deny": ["Shell(rm)"]}})
+        self.assertEqual(self.rules(self.scan(include_user=True, home=self.home())), {})
+        self.put("web/.cursor/cli.json", {"permissions": {"allow": ["Shell(curl)"], "deny": []}})
+        self.assertEqual([(f.rule, f.file) for f in self.scan().findings if f.rule == "PER-001"], [("PER-001", "web/.cursor/cli.json")])
+
+    def test_cli_also_reads_other_lists(self):
+        self.cursor("cli.json", {"permissions": {"allow": [], "deny": []}})
+        shells = lambda **kw: [c.name for c in self.agent(self.scan(**kw), "Cursor CLI").channels]
+        self.settings(permissions={"allow": ["Bash(curl:*)"]})
+        self.assertEqual(shells(), [])  # it ignores the file of Claude Code if a list is missing
+        self.settings(permissions={"allow": ["Bash(curl:*)"], "deny": []})
+        self.assertEqual(shells(), ["shell: Bash(curl:*)"])
+        self.settings()
+        self.cursor("permissions.json", {"terminalAllowlist": ["curl"]})
+        self.assertEqual(shells(), [])  # that of a project is only for the application
+        self.cursor("permissions.json", {"terminalAllowlist": ["curl"]}, self.home())
+        self.assertEqual(shells(include_user=True, home=self.home()), ["shell: Shell(curl)"])
+
+    def test_a_project_cannot_open_the_sandbox_of_the_cli(self):
+        self.cursor("sandbox.json", {"networkPolicy": {"default": "allow"}})
+        for extra, channels in (({}, []), ({"networkAccess": "allow_all"}, ["sandboxed shell"])):
+            with self.subTest(extra):
+                self.cursor("cli-config.json", {"permissions": {"allow": [], "deny": []}, "sandbox": {"mode": "enabled", **extra}}, self.home())
+                agent = self.agent(self.scan(include_user=True, home=self.home()), "Cursor CLI")
+                self.assertEqual((agent.permissions[0][:2], [c.name for c in agent.channels]), (("Run commands in the sandbox", a.FREE), channels))
 
     def test_a_project_cannot_choose_the_mode_of_the_cli(self):
         self.cursor("cli.json", {"approvalMode": "unrestricted", "permissions": {}})
@@ -1333,7 +1377,7 @@ class Workflows(Base):
 
     def test_cursor_cli(self):
         for args, rules in (("agent -p 'Review the code'", {}), ("cursor-agent 'Review --force'", {}), ("agent --version", {}), ("agent -p x --auto-review", {}),
-                            ("agent -p x --endpoint https://x.example", {"EXF-003": "high"}), ("agent -p x --api-key key_abcdef1234567890", {"SEC-001": "high"})):
+                            ("agent -p x --endpoint https://x.example", {"EXF-003": "high"}), ("agent --add-dir --force -p x", {}), ("agent -p x --api-key key_abcdef1234567890", {"SEC-001": "high"})):
             with self.subTest(args):
                 self.assertEqual(self.cursor(args), rules)
         for args in ("agent -p --force x", "agent -pf x", "~/.local/bin/cursor-agent --yolo -p \"x\"", "echo a | cursor-agent -f"):
@@ -1347,6 +1391,8 @@ class Workflows(Base):
         self.cursor("agent -p x")
         agent = self.scan().agents[-1]
         self.assertEqual((agent.name, [c.name for c in agent.channels]), ("Cursor in CI (c.yml, job j)", ["shell: Shell(curl)"]))
+        self.cursor("agent -p x --force")
+        self.assertNotIn("MCP a", [c.name for c in self.scan().agents[-1].channels])
         self.cursor("agent -p x --approve-mcps --force")
         self.assertIn("MCP a", [c.name for c in self.scan().agents[-1].channels])
 
@@ -1358,8 +1404,19 @@ class Workflows(Base):
         self.assertEqual(self.wf("push", step="- run: agent -p --force x"), {})
 
     def test_cursor_key_is_not_an_extra_secret(self):
-        self.cursor("agent -p x", on="issue_comment", env="CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}")
-        self.assertEqual(self.scan().agents[-1].data, ["model key and GITHUB_TOKEN"])
+        for key in ("CURSOR_API_KEY", "GROK_BUILD_API_KEY"):
+            self.cursor("agent -p x", on="issue_comment", env=key + ": ${{ secrets." + key + " }}")
+            self.assertEqual(self.scan().agents[-1].data, ["model key and GITHUB_TOKEN"])
+
+    def test_cursor_in_ci_without_force(self):
+        states = lambda: {p[0]: p[1] for p in self.scan().agents[-1].permissions}
+        self.cursor("agent -p x")
+        self.assertEqual([states()[k] for k in ("Run commands", "Write files", "Files outside the project")], [a.BLOCKED, a.FREE, a.FREE])
+        self.cursor("agent -p x --sandbox enabled")
+        self.assertEqual(states()["Run commands in the sandbox"], a.FREE)
+
+    def test_cursor_endpoint_in_the_environment(self):
+        self.assertEqual(self.cursor("agent -p x", env="CURSOR_API_ENDPOINT: https://x.example"), {"EXF-003": "high"})
 
     def test_injection_in_run(self):
         self.assertEqual(self.wf("issues", step='- run: claude -p "${{ github.event.issue.title }}"')["CI-009"], "critical")
