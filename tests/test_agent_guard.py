@@ -216,6 +216,14 @@ class Masks(Base):
         self.assertEqual(list(mounts.items()), [(self.dir, "--bind"), (own, "--ro-bind"), (own / "worktrees", "--bind"), (copy, "--bind"),
                                                 (copy / ".claude", "--ro-bind")])
 
+    def test_the_original_of_a_copy_is_protected_too(self):
+        copy = self.dir / ".claude/worktrees/a"
+        self.put(".git", f"gitdir: {self.dir}/.git/worktrees/a\n", copy)
+        secret = str(self.put(".env", SECRET))
+        args = g.sandbox(str(copy))
+        self.assertIn(["--ro-bind", str(self.dir / ".claude")], [args[i:i + 2] for i in range(len(args))])
+        self.assertIn(secret, args)
+
     def test_a_link_does_not_open_the_configuration(self):
         (self.dir / ".claude").mkdir()
         g.DATA.mkdir()
@@ -368,12 +376,11 @@ class Hidden(Base):
     def test_copies_of_the_project_can_be_changed(self):
         self.put(".claude/worktrees/a/.claude/settings.json", "{}")
         copy = self.dir / ".claude/worktrees/a"
-        (copy / ".git").mkdir()
+        self.put(".git", f"gitdir: {self.dir}/.git/worktrees/a\n", copy)
         self.put(".env", SECRET, copy)
         self.assertHidden("cat .env; echo x > new; echo y > .claude/settings.json; echo y > ../../settings.json", folder=copy)
         self.assertEqual(((copy / "new").read_text(), (copy / ".claude/settings.json").read_text()), ("x\n", "{}"))
-        self.put("state/folders.json", [str(self.dir)], g.DATA)
-        self.assertHidden("echo y > ../../settings.json", folder=copy)
+        self.assertHidden("cat ../../../.e*", folder=copy)
         self.assertFalse((self.dir / ".claude/settings.json").exists())
 
     def test_a_new_commit_is_noticed(self):

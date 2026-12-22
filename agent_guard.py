@@ -708,6 +708,15 @@ def project_of(folder: str) -> Path:
     return path
 
 
+def original_of(project: Path) -> list:
+    """The main folder of the repository, if the project is one of its worktrees: both share configuration and secrets."""
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        found = re.match(r"gitdir: (.+)/\.git/worktrees/[^/\n]+\s*$", (project / ".git").read_text(encoding="utf-8"))
+        if found:
+            return [Path(os.path.realpath(project / found[1]))]
+    return []
+
+
 def is_shared(folder: Path) -> bool:
     """Whether a command only passes through this folder: it belongs to the system or contains many projects."""
     return folder in (Path("/"), Path("/tmp"), HOME, *HOME.parents) or str(folder).startswith(SYSTEM_FOLDERS)
@@ -889,7 +898,7 @@ def sandbox(folder: str) -> list:
     """Arguments of bwrap that hide the secrets. The rest of the machine stays as it is."""
     here = project_of(folder)
     known = [Path(p) for p in read_json(DATA / "state/folders.json", []) + [os.path.expanduser(f) for f in config().get("folders", [])]]
-    projects = list(dict.fromkeys([*([] if is_shared(here) else [here]), *(p for p in known if p.is_dir())]))
+    projects = list(dict.fromkeys([*(p for p in (here, *original_of(here)) if not is_shared(p)), *(p for p in known if p.is_dir())]))
     secret_files, hidden, replaced, borrowed = home_secrets(), [], {}, []
     for project in projects:
         secret_files += find_secrets(project)
