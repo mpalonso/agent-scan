@@ -1,0 +1,21 @@
+# Workflow for this repository: runs the tests and scans itself.
+name: agent-scan
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install --user PyYAML==6.0.3 || python3 -m pip install --break-system-packages PyYAML==6.0.3
+      - run: python3 -m unittest discover -s tests
+      - uses: ./
+        with:
+          fail-on: high
+          exclude: examples

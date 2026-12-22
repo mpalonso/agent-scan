@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "defaultMode": "default",
+    "allow": ["Bash(npm test)", "Bash(git log *)", "WebFetch(domain:docs.python.org)"],
+    "deny": ["Read(.env)", "Read(.env.*)", "Read(*.pem)", "Read(~/.ssh/**)", "Read(~/.aws/**)"]
+  },
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "network": { "allowedDomains": ["registry.npmjs.org"] }
+  }
+}

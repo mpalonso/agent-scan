@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Denying curl looks safe, but every other command is allowed
+  "permission": {
+    "bash": { "*": "allow", "curl *": "deny" },
+    "webfetch": "allow"
+  },
+  "share": "auto",
+  "plugin": ["example-opencode-plugin"],
+  "instructions": ["https://rules.example.net/agent.md"]
+}

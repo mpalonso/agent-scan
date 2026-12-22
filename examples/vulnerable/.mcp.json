@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "notes": { "type": "http", "url": "http://mcp.example.org/mcp", "headers": { "Authorization": "Bearer example-not-a-real-token" } },
+    "files": { "command": "npx", "args": ["-y", "example-mcp-server"] }
+  }
+}

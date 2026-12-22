@@ -1,1 +1,117 @@
 # agent-scan
+
+Shows what an AI agent can do in your repository, which sensitive data it can reach and how it could leak that data to third parties. It works on your machine and as a GitHub Action.
+
+It analyzes Claude Code and opencode. The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds.
+
+## Local use
+
+Requires Python 3.9 or later. Analyzing workflows also requires PyYAML (`python3 -m pip install pyyaml`).
+
+```bash
+python3 agent_scan.py /path/to/repo                  # report on screen
+python3 agent_scan.py /path/to/repo --include-user   # also reads your personal configuration
+python3 agent_scan.py . --fail-on high               # exits with an error on high or critical risk
+python3 agent_scan.py . --output sarif=report.sarif --output markdown=report.md
+```
+
+Try it on the examples: `python3 agent_scan.py examples/vulnerable`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No findings at the `--fail-on` level, or the option was not used |
+| 1 | At least one finding at that level or above |
+| 2 | Invalid arguments |
+| 3 | With `--fail-on`: no findings at that level, but some file could not be analyzed |
+
+## Use in GitHub Actions
+
+Add this workflow to the repository you want to check. Replace `COMMIT_SHA` with the full SHA of the commit you want to use:
+
+```yaml
+name: agent-scan
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: mpalonso/agent-scan@COMMIT_SHA
+        with:
+          fail-on: high
+```
+
+The report appears in the job summary. Inputs: `path`, `fail-on`, `exclude`, `ignore` and `sarif-file`. The action downloads PyYAML from PyPI into a separate environment.
+
+Use `pull_request`, not `pull_request_target`: the scanner does not need secrets.
+
+## What it reads
+
+| Agent | Files |
+|---|---|
+| Claude Code | `.claude/settings.json`, `.claude/settings.local.json`, hooks, skills, commands, subagents and `.mcp.json` |
+| opencode | `opencode.json(c)`, `.opencode/opencode.json(c)`, agents, commands, skills, plugins and custom tools in `.opencode/` |
+| Both | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
+
+`--include-user` adds `~/.claude`, `~/.claude.json` and `~/.config/opencode`.
+
+opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
+
+## How risk is rated
+
+Each permission is in one of these states:
+
+- **ALLOWED**: the agent does it without asking.
+- **REVIEWED**: the auto mode classifier decides.
+- **ASKS**: it asks for confirmation.
+- **BLOCKED**: it cannot do it.
+
+Exfiltration (`EXF-001`) combines three pieces:
+
+1. Sensitive data the agent can reach.
+2. An open way out: shell, web, MCP, hooks or GitHub.
+3. Third-party content that can give the agent orders.
+
+With all three pieces and a destination the attacker can choose, the risk is critical.
+
+## What it checks
+
+| Rules | What they detect |
+|---|---|
+| `EXF-*` | Complete exfiltration paths, hooks and plugins that send data, redirected model traffic, sessions published automatically, disabled TLS |
+| `EXE-*` | Automatic commands that download code and run it |
+| `PER-*` | Overly broad shell, web and edit rules, modes without confirmation, exposed home folders, agents with extra permissions |
+| `SBX-*` | A sandbox the agent can leave |
+| `DAT-*`, `SEC-*` | Unprotected files with secrets and credentials hardcoded in the configuration |
+| `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
+| `PLG-*` | opencode plugins that load on their own or have no pinned version |
+| `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
+| `CI-*` | Workflows that run Claude or opencode: who can trigger them, token permissions, secrets, fork code, injection |
+
+## Exceptions
+
+`--ignore RULE` or `--ignore RULE:FILE` skips a finding, and `--exclude PATH` skips a folder. You set them when you call the scanner. There is no exceptions file in the analyzed repository, because whoever opens a pull request could change it to hide a risk.
+
+## Limits
+
+- It analyzes the permissions of Claude Code and opencode. If it finds configuration for Codex, Cursor, Copilot or others, it says so, but it only checks their known instruction files and the MCP servers of Cursor and VS Code.
+- It cannot see settings managed by your organization, installed Claude Code plugins, claude.ai connectors, approvals saved by opencode, `OPENCODE_*` variables on your machine or the options you use when you launch an agent by hand.
+- It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
+- The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
+- "No findings" does not mean the agent is safe.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), and on the [opencode permissions documentation](https://opencode.ai/docs/permissions), as of December 2026.
+
+## License
+
+[GPL-3.0](LICENSE)

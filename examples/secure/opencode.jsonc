@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // The last matching rule wins: general rules first, exceptions after
+  "permission": {
+    "*": "ask",
+    "read": { "*": "allow", "*.env": "deny", "*.env.*": "deny", "*.pem": "deny" },
+    "bash": { "*": "ask", "npm test": "allow", "git log *": "allow" },
+    "external_directory": "deny"
+  },
+  "share": "disabled"
+}

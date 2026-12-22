@@ -1,0 +1,47 @@
+name: agent-scan
+description: Detects the permissions of the repository's AI agents and the ways they could exfiltrate data.
+inputs:
+  path:
+    description: Folder to analyze.
+    default: "."
+  fail-on:
+    description: "Level that fails the job: never, low, medium, high or critical."
+    default: high
+  exclude:
+    description: Paths to skip, one per line.
+    default: ""
+  ignore:
+    description: Rules to skip (RULE or RULE:FILE), one per line.
+    default: ""
+  sarif-file:
+    description: Where to save the SARIF report. Leave empty to skip it.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        EXCLUDE: ${{ inputs.exclude }}
+        IGNORE: ${{ inputs.ignore }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        ACTION_DIR: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        # Separate environment and isolated mode (-I): nothing from the analyzed repository is imported or executed.
+        python3 -m venv "$RUNNER_TEMP/agent-scan-venv"
+        py="$RUNNER_TEMP/agent-scan-venv/bin/python"
+        "$py" -I -m pip install --quiet --disable-pip-version-check --only-binary :all: PyYAML==6.0.3
+        args=(--fail-on "$FAIL_ON" --output "markdown=$RUNNER_TEMP/agent-scan.md")
+        while IFS= read -r v; do [ -z "$v" ] || args+=("--exclude=$v"); done <<< "$EXCLUDE"
+        while IFS= read -r v; do [ -z "$v" ] || args+=("--ignore=$v"); done <<< "$IGNORE"
+        [ -z "$SARIF_FILE" ] || args+=(--output "sarif=$SARIF_FILE")
+        # The analyzed text must not trigger Actions commands (::command::)
+        stop="agent-scan-$("$py" -I -c 'import secrets; print(secrets.token_hex(16))')"
+        echo "::stop-commands::$stop"
+        code=0
+        "$py" -I "$ACTION_DIR/agent_scan.py" "${args[@]}" -- "$SCAN_PATH" || code=$?
+        echo "::$stop::"
+        [ ! -f "$RUNNER_TEMP/agent-scan.md" ] || cat "$RUNNER_TEMP/agent-scan.md" >> "$GITHUB_STEP_SUMMARY"
+        exit "$code"
