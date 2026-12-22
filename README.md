@@ -2,7 +2,7 @@
 
 Shows what an AI agent can do in your repository, which sensitive data it can reach and how it could leak that data to third parties. It works on your machine and as a GitHub Action.
 
-It also includes [agent-guard](#agent-guard), an optional program that stops Claude Code and opencode before they read or leak a secret.
+It also includes [agent-guard](#agent-guard), an optional and experimental program that stops Claude Code and opencode before they read or leak a secret.
 
 The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds. With `--new-since`, it also runs git to read another commit of the same repository, and keeps a temporary copy of it while it works.
 
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.8.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.9.0
         with:
           fail-on: high
 ```
@@ -79,7 +79,7 @@ If the repository already has findings that you are not going to fix now, `new-o
         with:
           persist-credentials: false
           fetch-depth: 2 # the pull request and its base; use 0 with a merge queue
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.8.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.9.0
         with:
           fail-on: high
           new-only: true
@@ -101,10 +101,10 @@ With `pull_request`, GitHub uses the workflow file of the pull request itself, s
 
 ### Versions
 
-[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.8.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
+[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.9.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
 
 ```bash
-git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.8.0^{}'
+git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.9.0^{}'
 ```
 
 Dependabot updates both the SHA and the comment if you enable it for `github-actions`. There is no moving tag such as `v0`. Until 1.0, a new minor version can add rules or change their severity, so it can report findings that the previous one did not; a patch version only fixes errors.
@@ -294,6 +294,8 @@ A finding can also be a false alarm, because a project can have good reasons to 
 
 `agent_guard.py` is a separate program that stops Claude Code and opencode while they work, before they read or leak a secret. It is optional, and the scanner does not need it. It never approves an action: it only adds limits to the permissions you already have.
 
+**It is experimental.** It is new, it has had little daily use, and it has not been tried on macOS or Windows. It can stop harmless commands, and there are [ways around it](#what-it-does-not-stop). Use it as one more barrier, not as the only one.
+
 ```bash
 python3 agent_guard.py install     # shows the files it will write and asks before writing them
 python3 agent_guard.py check       # tries the installed guard on a made-up secret
@@ -327,14 +329,19 @@ If the guard fails or takes too long, the action is blocked.
 | System | Reads each action | Hides the secrets |
 |---|---|---|
 | Linux with bubblewrap | Yes | Yes |
-| macOS | Yes | **No** |
+| Linux without bubblewrap | Yes | **No** |
+| macOS | Yes, but never tried on a Mac | **No** |
 | Windows | Not tested | **No** |
 
-Without the second layer, the guard stops mistakes, not an agent that insists: a variable, a script or base64 are enough to get around it. In our tests, 6 of 13 ways to send `.env` got through. That is why `install` refuses to continue there unless you add `--text-only`, and `check` reports it as `LIMITED`. The guard has not been run on macOS yet.
+Where the secrets are not hidden, the guard only reads the text of each action. That stops mistakes, not an agent that insists: a variable, a script or base64 are enough to get around it. In our first tests, 6 of 13 ways to send `.env` got through. That is why `install` refuses to continue there unless you add `--text-only`, and `check` reports it as `LIMITED`. What this document says about the sandbox does not apply there.
 
 ### Commands that need a secret
 
-A program that reads `.env`, such as a development server, fails inside the sandbox. `git push` over SSH works with `ssh-agent`, but not with the key file, and `gh` and Docker do not work. They are not allowed by default because both can run other programs, which would see the secrets too. List the commands you trust in `~/.agent-guard/config.json`:
+A program that reads `.env`, such as a development server, fails inside the sandbox. `git push` over SSH works with `ssh-agent`, but not with the key file; over HTTPS it fails if git takes the password from a file, the keyring or `gh`. `sudo` does not work, because the sandbox does not let a program gain privileges.
+
+`gh` and Docker do not work either. They are not allowed by default because both can run other programs, which would see the secrets too.
+
+List the commands you trust in `~/.agent-guard/config.json`:
 
 ```json
 { "allow": ["npm run dev", "docker compose *"], "folders": ["~/work"] }
@@ -347,15 +354,15 @@ In Claude Code, a command that you approve when the guard asks can also see the 
 
 ### What it does not stop
 
-- **A repository that turns it off.** Claude Code lets a project turn off your hooks, and opencode lets it remove your plugins. The scanner reports both (`PER-009`), so scan a repository before you open it. For Claude Code, an administrator can prevent it: `python3 agent_guard.py managed` prints the settings to save in `/etc/claude-code/managed-settings.json`.
+- **A repository that turns it off.** Claude Code lets a project turn off your hooks, and opencode lets it remove your plugins. The guard gives no warning when that happens. The scanner reports both (`PER-009`, of medium severity, so `--fail-on high` does not stop at it): scan a repository before you open it. For Claude Code, an administrator can prevent it: `python3 agent_guard.py managed` prints the settings to save, on Linux, in `/etc/claude-code/managed-settings.json`. The guard has nothing similar for opencode.
 - **An agent of opencode that insists.** A disguised command can create an `opencode.json` that removes the guard, if the project does not have that file. When it exists, commands cannot change it.
-- **MCP servers of opencode.** They run outside the sandbox. The guard only checks the values that the agent sends them. To hide the secrets from a server, start it with `["/home/you/.agent-guard/agent-guard-shell", "-c", "the command of the server"]`. Those of Claude Code are already inside, and one that needs a credential from your home folder must be in `allow`.
+- **MCP servers of opencode.** They run outside the sandbox. The guard only checks the values that the agent sends them. To hide the secrets from a server, start it with `["/home/you/.agent-guard/agent-guard-shell", "-c", "the command of the server"]`. That program only exists where the guard hides the secrets. Those of Claude Code are already inside, and one that needs a credential from your home folder must be in `allow`.
 - **What you share yourself**, such as `@.env` in a message, and the secrets that a command you approve prints.
 - **Secrets the guard does not know**: environment variables, files with other names, copies made before you installed it, git objects that no commit, stash or reflog reaches, other repositories inside the project, and secrets already pushed to a server. Change any secret that reached the git history.
 - **Programs that were already running** and accept orders in other ways, such as an editor.
 - Leaks of anything that is not a secret file, such as your code.
 
-Commands cannot change `.claude`, `.opencode` or `~/.claude` either, except `~/.claude/projects` and `.claude/worktrees`. The guard creates the first two in the project, empty, if they do not exist.
+In the sandbox, commands cannot change `.claude`, `.opencode`, `~/.claude`, `~/.claude.json` or `~/.config/opencode` either, except `~/.claude/projects` and `.claude/worktrees`. The guard creates the first two in the project, empty, if they do not exist.
 
 A command cannot commit or stash a hidden file, and `git log -p` stops at the commit that contains it.
 
@@ -415,8 +422,8 @@ This mapping is our own interpretation, meant to help you relate findings to you
 2. When the commit is in `main` and its workflow has passed, tag it and push only that tag:
 
 ```bash
-git tag -a v0.8.0 -m "agent-scan 0.8.0" main
-git push origin v0.8.0
+git tag -a v0.9.0 -m "agent-scan 0.9.0" main
+git push origin v0.9.0
 ```
 
 Never move or reuse a published tag: if something is wrong, release another version.
@@ -428,6 +435,8 @@ python3 -m unittest discover -s tests
 ```
 
 The tests that hide secrets are skipped where bubblewrap does not work, and also inside a session that agent-guard already protects. With `REQUIRE_SANDBOX=1` they fail instead, which is how the workflow runs them.
+
+Three other tests fail inside a protected session, because they need `examples/vulnerable/.env` or a git without the settings of the guard: run them in your own terminal.
 
 The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. For Gemini CLI, they are based on the documentation for [settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the [policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md), on the source code and the behavior of version 0.74.1, and on the source code of [run-gemini-cli](https://github.com/google-github-actions/run-gemini-cli). For Antigravity, they are based on the documentation for [permissions](https://antigravity.google/docs/permissions), [hooks](https://antigravity.google/docs/hooks), [MCP](https://antigravity.google/docs/mcp), [customization discovery](https://antigravity.google/docs/customization-discovery), [workspace trust](https://antigravity.google/docs/workspace-trust) and [remote agents](https://antigravity.google/docs/remote-agents), and on the behavior of `agy` 1.6.2. All of them as of December 2026. The behavior of Copilot CLI, Codex, Gemini CLI and `agy` was checked by running the four programs on Linux with a simulated model; `agy` ran only in headless mode and with an API key, so its auto mode, its sandbox and its question about trust come from the documentation; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action, run-gemini-cli, the remote agents of Gemini CLI, and the Cursor and Antigravity applications come only from documentation and source code.
 

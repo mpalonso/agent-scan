@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0
+
+- **agent-guard, experimental.** `agent_guard.py` is a new, optional program that stops Claude Code and opencode while they work, before they read or leak a secret. On Linux with bubblewrap it also hides the secrets from the commands. On macOS it only reads the text of each action, and it has not been tried on a Mac. Read [what it does not stop](README.md#what-it-does-not-stop) before you rely on it. The scanner and the action do not use it.
+- The `INS-*` rules know usual wordings of malicious instructions in eleven languages instead of two, and read text that is disguised or encoded. Many still get through: the README has the figures.
+- New rule `PER-009`, of medium severity: a repository that turns off your personal hooks in Claude Code, replaces the program that runs its commands, or removes your plugins in opencode.
+
+This version can report findings that 0.8.0 did not, in instruction files and in the configuration of Claude Code and opencode.
+
 ## 0.8.0
 
 Support for three more agents, each with its MCP servers, hooks, instructions and workflows:
