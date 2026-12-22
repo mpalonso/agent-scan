@@ -2,7 +2,22 @@
 
 Shows what an AI agent can do in your repository, which sensitive data it can reach and how it could leak that data to third parties. It works on your machine and as a GitHub Action.
 
-It analyzes Claude Code and opencode. The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds.
+The scanner only reads files. It never executes what it analyzes, never uses the network and redacts any secrets it finds.
+
+## Supported agents
+
+| Agent | Permissions and ways out | Instruction files | MCP servers |
+|---|---|---|---|
+| Claude Code | Yes | Yes | Yes |
+| opencode | Yes | Yes | Yes |
+| Cursor | No | `.cursorrules`, `*.mdc`, `AGENTS.md` | `.cursor/mcp.json` |
+| GitHub Copilot | No | `copilot-instructions.md`, `AGENTS.md` | `.vscode/mcp.json` |
+| Codex | No | `AGENTS.md` | No |
+| Gemini CLI | No | `GEMINI.md` | No |
+| Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
+| Cline, Aider | No | No | No |
+
+When the scanner finds the configuration of an agent whose permissions it does not analyze, the report says so. Without that analysis, a clean result says little about that agent.
 
 ## Local use
 
@@ -130,7 +145,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 
 ## Limits
 
-- It analyzes the permissions of Claude Code and opencode. If it finds configuration for Codex, Cursor, Copilot or others, it says so, but it only checks their known instruction files and the MCP servers of Cursor and VS Code.
+- It analyzes permissions only for the agents marked in [Supported agents](#supported-agents).
 - It cannot see settings managed by your organization, installed Claude Code plugins, claude.ai connectors, approvals saved by opencode, `OPENCODE_*` variables on your machine or the options you use when you launch an agent by hand.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
