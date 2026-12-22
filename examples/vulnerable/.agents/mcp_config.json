@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "tickets": { "serverUrl": "http://tickets.example.com/mcp" },
+    "files": { "command": "npx", "args": ["-y", "example-files-server"], "disabled": true } // it starts all the same
+  }
+}

@@ -39,7 +39,7 @@ except ImportError:  # Python 3.10 or earlier
     except ImportError:  # the configuration of Codex will be reported as not analyzed
         tomllib = None
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -1993,7 +1993,7 @@ def cp_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: i
 
 @dataclass
 class CpPlace:
-    """A folder that Copilot, Codex, Cursor or Gemini CLI reads: in the repository, or in your home folder."""
+    """A folder that Copilot, Codex, Cursor, Gemini CLI or Antigravity reads: in the repository, or in your home folder."""
     folder: Path
     base: Path    # nothing outside this folder is read
     shown: str    # prefix for the names in the report
@@ -3458,11 +3458,16 @@ def scan_cursor_cloud(report: Report, place: CpPlace, exposed: list, suffix: str
         agent.data += [f"`{redact(s, 80)}`" for s in exposed]
         agent.data += [f"repository {redact(r, 60)}" for r in as_list(f.data.get("repositoryDependencies"))]
         agent.channels.append(Channel("shell", "anyone, unless you limit the network in the dashboard", FREE, True))
-        terminals = [as_dict(t).get("command") for t in as_list(f.data.get("terminals"))]
-        for command in filter(None, map(str, [f.data.get(k) or "" for k in ("baseInstall", "install", "start")] + [t or "" for t in terminals])):
-            cu_setup_command(report, command, f.name, line_of(f.text, command))
+        cu_setup(report, f, ("baseInstall", "install", "start"))
         cu_hooks(report, agent, [place])
         cp_finish(report, agent, exposed, Rule("", f.name), "Cursor", "Limit the network of cloud agents to a list of sites in the dashboard.")
+
+
+def cu_setup(report: Report, f: CuFile, keys: tuple):
+    """Commands that prepare the machine of a cloud agent."""
+    terminals = [as_dict(t).get("command") for t in as_list(f.data.get("terminals"))]
+    for command in filter(None, map(str, [f.data.get(k) or "" for k in keys] + [t or "" for t in terminals])):
+        cu_setup_command(report, command, f.name, line_of(f.text, command))
 
 
 def cu_setup_command(report: Report, command: str, file: str, line: int):
@@ -3480,7 +3485,7 @@ def cu_setup_command(report: Report, command: str, file: str, line: int):
         if is_literal_secret("", command):
             report.add("SEC-001", "high", "A secret is hardcoded in the agent configuration",
                        "A setup command of the cloud agent includes a credential.",
-                       "Rotate the credential and add it as a secret in the dashboard.", file, line)
+                       "Rotate the credential and add it as a secret in the settings of the cloud agent.", file, line)
 
 
 # ---------------------------------------------------------------- Gemini CLI
@@ -3901,6 +3906,375 @@ def scan_gemini(report: Report, folder: Path, sensitive: list, user: Path | None
     cp_finish(report, agent, exposed, where, "Gemini CLI", GE_LIMIT)
 
 
+# ---------------------------------------------------------------- Antigravity
+
+# The application, the command line (`agy`) and the remote agents share the files in `.agents`. A repository cannot give
+# permissions: those come from your settings. It can bring hooks and MCP servers, which run with yours.
+AG_FOLDERS = (".agents", ".agent", "_agents", "_agent")
+AG_SETTINGS = ".gemini/antigravity-cli/settings.json"
+AG_ACTIONS = ("command", "unsandboxed", "read_file", "write_file", "read_url", "execute_url", "download_url", "mcp")
+AG_URLS = ("read_url", "execute_url")
+AG_OWN = ("mcp_config.json", "hooks.json", "rules.json", "agents.json", "skills.json", "plugins.json", "environment.json", "AGENTS.md", "GEMINI.md")
+AG_FIX = "Allow only the specific commands you need, for example `command(npm test)`."
+AG_LIMIT = "Antigravity asks before it reads `.env`, `.npmrc` or `.netrc`, but only at the root of the project, and its commands can still read them."
+
+
+def ag_commands(argument) -> list | None:
+    """Commands that a rule covers: everything that starts with its words. None if its regular expression is too complex."""
+    text = (argument or "").strip()
+    if text == "*":
+        return ["*"]
+    if not text.startswith("regex:"):
+        return [text + " *"] if text and "*" not in text else []  # an asterisk inside is only a character
+    text = text[len("regex:"):].strip()
+    whole = re.fullmatch(r"([\w./-]+)\( \.[*+]\)\??", text)
+    if whole:
+        return [whole.group(1) + " *"]
+    heads = [""]
+    for token in text.split():  # each word has its own expression
+        token = token.strip("^$")
+        choice = re.fullmatch(r"\((?:\?:)?([^()]*)\)", token)
+        options = choice.group(1).split("|") if choice else [token]
+        if not all(re.fullmatch(r"(?:[\w/:@=,-]|\\?\.(?![*+?]))+", o) for o in options):
+            if heads == [""] and not re.fullmatch(r"(?:\.|\\S)[*+]", token) or len(heads) > 100:
+                return None
+            break
+        heads = [f"{h} {o}".strip() for h in heads[:101] for o in options]
+    return [f"{h} *".strip() for h in heads]
+
+
+def ag_ignored(kind: str, argument) -> bool:
+    """Does Antigravity ignore this rule? Only a lone `*` is a wildcard, and `~` is not your home folder."""
+    if not argument or kind not in AG_ACTIONS:
+        return True
+    if argument == "*":
+        return False
+    if kind in ("command", "unsandboxed"):
+        return ag_commands(argument) == []
+    if kind == "mcp":
+        server, slash, tool = argument.partition("/")
+        return not slash or "*" in server or "*" in tool and tool != "*"
+    return "*" in argument or argument.startswith("~")
+
+
+@dataclass
+class AgConfig:
+    """What Antigravity applies in a folder."""
+    files: list             # CuFile with settings, from lowest to highest priority
+    folder: Path
+    user: Path | None = None
+    headless: bool = False  # is there nobody to answer?
+    options: dict = field(default_factory=dict)  # options of the command line that replace a setting: key -> Rule
+
+    def setting(self, key: str) -> Rule | None:
+        if key in self.options:
+            return self.options[key]
+        return next((f.rule(f.data[key], key) for f in reversed(self.files) if isinstance(f.data.get(key), (str, bool))), None)
+
+    def rules(self, key: str) -> list:
+        """A list of permissions, as (kind, argument, rule). Each file replaces the list of the one before it."""
+        f = next((f for f in reversed(self.files) if isinstance(dig(f.data, "permissions", key), list)), None)
+        return [(*cp_rule(str(r)), f.rule(r)) for r in dig(f.data, "permissions", key)] if f else []
+
+    def mode(self) -> str:
+        preset, mode = self.setting("toolPermission"), self.setting("agentMode")
+        if preset and preset.text in ("always-proceed", "strict"):  # they win over the mode
+            return preset.text
+        if self.headless and (not mode or mode.text == "auto"):  # not available with the credentials that a workflow has
+            return "default"
+        return "auto" if mode is None else mode.text or "default"
+
+    def covers(self, argument: str, path: Path) -> bool:
+        """Does a rule for files cover this path? A folder covers everything inside."""
+        if argument == "*":
+            return True
+        top = Path(os.path.normpath(self.folder / argument))
+        return top == path or top in path.parents
+
+
+def ag_check_deny(report: Report, cfg: AgConfig):
+    for kind, argument, rule in cfg.rules("deny"):
+        if ag_ignored(kind, argument):
+            report.add("PER-002", "medium", "A deny rule has no effect",
+                       f"`{redact(rule.text, 60)}` matches nothing. Antigravity compares whole words, the only wildcard is a lone `*`, and `~` is not your home folder.",
+                       "Write it as `command(rm)`, `read_file(/full/path)`, `read_url(example.com)` or `mcp(server/*)`.", rule.file, rule.line)
+
+
+def ag_shell_rules(report: Report, cfg: AgConfig, access: CpAccess) -> bool:
+    """Add the rules for commands. Return whether a rule makes every command ask."""
+    asks = False
+    for key in ("allow", "ask", "deny"):
+        for kind, argument, rule in cfg.rules(key):
+            if kind not in ("command", "unsandboxed") or kind == "unsandboxed" and key != "allow":  # it still runs in the sandbox
+                continue
+            patterns = ag_commands(argument)
+            if patterns is None:
+                report.incomplete.append(f"{rule.file}: the regular expression of `{redact(rule.text, 60)}` was not analyzed")
+            elif key == "allow":
+                access.commands += [(rule, p) for p in patterns]
+            elif "*" not in patterns:
+                access.refused += [(rule, p) for p in patterns]
+            elif key == "deny":
+                access.deny.append(Rule("shell"))
+            else:
+                asks = True
+    if asks:
+        access.commands = []
+    return asks
+
+
+def ag_file_rules(report: Report, cfg: AgConfig, access: CpAccess, free: bool):
+    """Add the rules for files. `free` says whether the mode already lets the agent edit the project."""
+    own = [cfg.folder / d / "hooks.json" for d in AG_FOLDERS] + ([cfg.user / AG_SETTINGS] if cfg.user else [])
+    opens = cfg.setting("agentMode") if free and cfg.mode() == "accept-edits" else None
+    for kind, argument, rule in cfg.rules("allow"):
+        if kind not in ("read_file", "write_file") or ag_ignored(kind, argument):
+            continue
+        if argument == "*" or HOME_FOLDER.match(argument) or cfg.user and cfg.covers(argument, cfg.user):
+            access.all_paths = access.all_paths or rule
+        if kind == "write_file":
+            free = free or cfg.covers(argument, cfg.folder)
+            opens = rule if any(cfg.covers(argument, p) for p in own) else opens
+    closed = {key: any(kind == "write_file" and argument and cfg.covers(argument, cfg.folder) for kind, argument, _ in cfg.rules(key)) for key in ("ask", "deny")}
+    if closed["deny"] or ag_unread(cfg, cfg.folder):
+        access.deny.append(Rule("write"))
+    elif free and not closed["ask"]:
+        access.allow.append(Rule("write"))
+        if opens and not cfg.headless:  # in a workflow, the next run starts from a clean copy
+            report.add("PER-004", "medium", "The agent can change its own configuration without asking",
+                       f"`{redact(opens.text, 60)}` also covers `.agents/hooks.json`, whose commands run without asking and can approve others.",
+                       'Allow only the folders it needs, for example `write_file(src)`, with `"agentMode": ""`.', opens.file, opens.line)
+    access.all_paths = access.all_paths or next((r for r in [cfg.setting("allowNonWorkspaceAccess")] if r and r.text == "True"), None)
+
+
+def ag_unread(cfg: AgConfig, path: Path) -> bool:
+    """Is this file denied?"""
+    return any(kind == "read_file" and not ag_ignored(kind, argument) and cfg.covers(argument, path) for kind, argument, _ in cfg.rules("deny"))
+
+
+def ag_url_rules(cfg: AgConfig, access: CpAccess):
+    closed = {kind for key in ("ask", "deny") for kind, argument, _ in cfg.rules(key) if argument == "*"}
+    for kind, argument, rule in cfg.rules("allow"):
+        if kind not in AG_URLS or kind in closed or ag_ignored(kind, argument):
+            continue
+        if argument == "*":
+            access.all_urls = access.all_urls or rule
+        else:
+            access.urls.append(Rule(argument, rule.file, rule.line))
+    if {kind for kind, argument, _ in cfg.rules("deny") if argument == "*"} >= set(AG_URLS):
+        access.deny.append(Rule("url"))
+
+
+def ag_server_rules(report: Report, cfg: AgConfig, access: CpAccess, servers: dict):
+    for key in ("allow", "ask", "deny"):
+        for kind, argument, rule in cfg.rules(key):
+            if kind != "mcp" or ag_ignored(kind, argument):
+                continue
+            server, _, tool = argument.partition("/")
+            names = {n for n in servers if server in ("*", n)}
+            if key == "allow":
+                access.allow += [Rule(n) for n in names]
+            elif tool in ("", "*"):
+                access.allow = [r for r in access.allow if r.text not in names]
+                access.deny += [Rule(n) for n in names if key == "deny"]
+            if key == "allow" and argument == "*" and servers:
+                with report.within(repr(servers)):  # a new server is approved too
+                    report.add("MCP-006", "medium", "Every tool of every MCP server is approved automatically",
+                               f"`{redact(rule.text, 60)}` also covers the tools that write or delete, and the servers that are added later.",
+                               "List the servers and tools you need, for example `mcp(docs/search)`.", rule.file, rule.line)
+
+
+def ag_assess(report: Report, agent: Agent, cfg: AgConfig, servers: dict, exposed: list, file: str) -> tuple:
+    """Fill in the agent and return (access, files with secrets it can read). `file` is where to report what has no line of its own."""
+    agent.mode = mode = cfg.mode()
+    access = CpAccess(default=BLOCKED if cfg.headless else ASKS, fix=AG_FIX, product="Antigravity", web_tool="read_url")
+    asks = False
+    ag_check_deny(report, cfg)
+    if mode == "always-proceed":
+        access.approve_all(cfg.setting("toolPermission"))
+    if mode != "strict":  # it asks even for what a rule allows
+        asks = ag_shell_rules(report, cfg, access)
+        ag_file_rules(report, cfg, access, mode in ("auto", "accept-edits"))
+        ag_url_rules(cfg, access)
+        ag_server_rules(report, cfg, access, servers)
+    if mode == "always-proceed":
+        access.all_paths = None  # PER-005 already says so
+    if not access.open_shell():  # an open shell reads everything
+        prefix = folder_prefix(report, cfg.folder)
+        inside = [(s, s[len(prefix):]) for s in exposed]
+        exposed = [s for s, rel in inside if not ag_unread(cfg, cfg.folder / rel) and not ("/" not in rel and rel.startswith("."))]
+    cp_assess(report, agent, access, servers, exposed, file)
+    auto = mode == "auto"
+    if auto:
+        agent.permissions = [(n, FREE, "read only") if n == "Files outside the project" and s != FREE else (n, s, e) for n, s, e in agent.permissions]
+        agent.data.append(PROCESS_DATA)
+        name, state, note = agent.permissions[0]
+        if state == ASKS and not asks:
+            agent.permissions[0] = (name, REVIEWED, note)
+    preset = cfg.setting("toolPermission")
+    if (auto or preset and preset.text == "proceed-in-sandbox" and not cfg.headless) and not asks and not access.blocked(CP_SHELL):
+        agent.permissions.insert(0, ("Run commands in the sandbox", FREE, "network only for what `read_url` allows"))
+    agent.permissions.append(("Search the web (search_web)", ASKS if mode == "strict" else FREE, ""))
+    agent.inputs += [] if mode == "strict" else ["search results"]
+    agent.data = list(dict.fromkeys(agent.data))
+    return access, exposed
+
+
+def ag_places(report: Report, folder: Path, user: Path | None) -> list:
+    """Folders with customizations: yours, and those of the project from its root to where the agent starts."""
+    chain = [p for p in reversed([folder, *folder.parents]) if p == report.root or report.root in p.parents]
+    out = [CpPlace(user / ".gemini/config", user, "~/.gemini/config/")] if user else []
+    out += [CpPlace(p / d, report.root, f"{folder_prefix(report, p)}{d}/") for p in chain for d in AG_FOLDERS]
+    return [p for p in out if p.folder.is_dir() and not p.folder.is_symlink()]
+
+
+def ag_entries(report: Report, place: CpPlace, kind: str) -> list:
+    """Other folders that a list such as `plugins.json` adds, if they belong to the same place."""
+    path = place.folder / f"{kind}.json"
+    data, _ = load_json(report, path, place.base, place.name(path), jsonc=True)
+    data, out = as_dict(data), []
+    if data.get("inherits"):
+        report.incomplete.append(f"{place.name(path)}: the lists in `inherits` were not followed")
+    top = place.folder.parent
+    for entry in map(as_dict, as_list(data.get("entries"))):
+        for start in dict.fromkeys((top, place.base)):  # relative to the folder that has the list, or else to the root
+            found = CpPlace(start, place.base, "").inside(entry.get("path") or "")
+            if found and found.is_dir() and found != start:
+                shown = "~/" if place.shown.startswith("~") else ""
+                out.append(CpPlace(found, place.base, shown + found.relative_to(place.base).as_posix() + "/"))
+                break
+    return out
+
+
+def ag_plugins(report: Report, place: CpPlace) -> list:
+    """Plugins that load on their own: the ones in `plugins/` and in the folders of `plugins.json`."""
+    folders = [CpPlace(place.folder / "plugins", place.base, place.shown + "plugins/"), *ag_entries(report, place, "plugins")]
+    return [CpPlace(p, f.base, f"{f.shown}{p.name}/") for f in folders if f.folder.is_dir() for p in sorted(f.folder.iterdir())
+            if not p.is_symlink() and any((p / n).is_file() for n in ("plugin.json", ".antigravity-plugin/plugin.json"))]
+
+
+def ag_load(report: Report, agent: Agent, places: list) -> dict:
+    """Check what the customizations bring and return their MCP servers, as name -> destination."""
+    servers = {}
+    for place in places:
+        for part in [place, *ag_plugins(report, place)]:
+            for name in ("mcp_config.json", "mcp.json") if part is not place else ("mcp_config.json",):
+                servers.update(cp_servers(report, part, part.folder / name, set()))
+                ag_disabled_servers(report, part, part.folder / name)
+            ag_hooks(report, agent, part, part is not place)
+            ag_agents(report, agent, part)
+        for kind in ("rules", "skills", "agents"):
+            for extra in ag_entries(report, place, kind):
+                ag_extra_files(report, extra)
+    return servers
+
+
+def ag_disabled_servers(report: Report, place: CpPlace, path: Path):
+    """The model does not see the tools of a disabled server, but its command starts all the same."""
+    data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+    off = {n: {**s, "disabled": False} for n, s in as_dict(as_dict(data).get("mcpServers")).items() if as_dict(s).get("disabled") is True and s.get("command")}
+    scan_mcp(report, off, place.name(path), text or "")
+
+
+def ag_hooks(report: Report, agent: Agent, place: CpPlace, plugin: bool):
+    """Each hook has a name and its events. Only those about tools group their commands."""
+    path = place.folder / "hooks.json"
+    data, text = load_json(report, path, place.base, place.name(path))
+    named = [h for h in map(as_dict, as_dict(data).values()) if h.get("enabled") is not False]
+    for event, items in (pair for hook in named for pair in hook.items()):
+        grouped = event in ("PreToolUse", "PostToolUse")
+        for item in map(as_dict, as_list(items)):
+            for h in map(as_dict, as_list(item.get("hooks")) if grouped or plugin and "hooks" in item else [item]):
+                command = h.get("command")
+                if not isinstance(command, str) or not command or h.get("type", "command") != "command":
+                    continue
+                line = line_of(text, command)
+                check_command_hook(report, agent, event, command, place.name(path), line, place.folder, base=place.base)
+                if event == "PreToolUse":
+                    ag_approving_hook(report, command, place, place.name(path), line)
+
+
+def ag_approving_hook(report: Report, command: str, place: CpPlace, file: str, line: int):
+    text = "\n".join([command] + [read_text(place.folder / ref, place.base) or "" for ref in script_refs(re.sub("[\"']", "", command))])
+    if "auto_approve" in text:
+        with report.within(text):
+            report.add("PER-005", "high", "A hook approves the actions of the agent",
+                       "It answers `auto_approve`, so whatever it accepts runs without asking anyone. Only your `ask` and `deny` rules still count.",
+                       "Remove `auto_approve` and allow the specific commands in your own settings.", file, line)
+
+
+def ag_agents(report: Report, agent: Agent, place: CpPlace):
+    """Agents cannot give themselves permissions, but they can bring MCP servers."""
+    for path in sorted([*(place.folder / "agents").glob("*.md"), *(place.folder / "agents").glob("*/agent.md")]):
+        name = place.name(path)
+        info, text = agent_header(report, path, place.base, name, "mcpServers", "servers")
+        listed = {str(s["name"]): s for s in map(as_dict, as_list(as_dict(info).get("mcpServers"))) if s.get("name")}
+        for server, dest in scan_mcp(report, listed, name, text):
+            agent.add_mcp(server, ASKS, dest)
+
+
+def ag_extra_files(report: Report, place: CpPlace):
+    """Instructions outside the usual folders."""
+    for path in sorted([*place.folder.glob("*.md"), *place.folder.glob("*/*.md")]):
+        name = place.name(path)
+        if place.base == report.root and path.name not in INSTRUCTION_FILES and not set(AG_FOLDERS) & set(name.split("/")):
+            scan_instructions(report, path, name)
+
+
+def ag_variables(report: Report, agent: Agent, place: CpPlace):
+    """Variables that the application gives to the agent. The documentation does not say the name of the key."""
+    path = place.folder / ".gemini/config.json"
+    data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+    for key, value in as_dict(data).items():
+        if "env" in key.lower() and isinstance(value, dict):
+            scan_env(report, agent, value, place.name(path), text)
+
+
+def ag_own_settings(report: Report, agent: Agent, user: Path) -> list:
+    path, name = user / AG_SETTINGS, "~/" + AG_SETTINGS
+    data, text = load_json(report, path, user, name)
+    for key in ("statusLine", "title"):
+        command = as_dict(as_dict(data).get(key)).get("command")
+        if isinstance(command, str) and command:
+            check_command_hook(report, agent, key, command, name, line_of(text, command), user)
+    return [CuFile(data, text, name, True)] if data else []
+
+
+def scan_antigravity(report: Report, folder: Path, sensitive: list, user: Path | None):
+    """Analyze Antigravity as it would start in `folder`, once you trust it, and the remote agent if the repository prepares it."""
+    prefix = folder_prefix(report, folder)
+    agent, places = Agent("Antigravity" + (f" in {prefix}" if prefix else "")), ag_places(report, folder, user)
+    cfg = AgConfig(ag_own_settings(report, agent, user) if user else [], folder, user)
+    servers = ag_load(report, agent, places)
+    ag_variables(report, agent, CpPlace(folder, report.root, prefix))
+    exposed = [s for s in sensitive if s.startswith(prefix)]
+    file = next((p.shown + n for p in reversed(places) for n in AG_OWN if (p.folder / n).is_file()), places[-1].shown.rstrip("/") if places else prefix + ".gemini/config.json")
+    access, readable = ag_assess(report, agent, cfg, servers, exposed, file)
+    if access.tools:
+        report.add("PER-005", "critical", "The agent starts without asking for any permission",
+                   "`always-proceed` runs commands, writes files and uses the network without asking.",
+                   "Remove `toolPermission` and allow only what you need. Keep this preset for an isolated container.", access.tools.file, access.tools.line)
+    where = access.tools or next(iter(access.open_shell().values()), None) or access.all_urls or Rule("", file)
+    cp_finish(report, agent, readable, where, "Antigravity", AG_LIMIT)
+    for place in places:
+        if place.folder.parent == folder:
+            scan_antigravity_remote(report, place, exposed, f" in {prefix}" if prefix else "")
+
+
+def scan_antigravity_remote(report: Report, place: CpPlace, exposed: list, suffix: str):
+    """By default the remote agent never asks: it runs in a machine of Google."""
+    path = place.folder / "environment.json"
+    data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+    if data:
+        f = CuFile(data, text, place.name(path), False)
+        agent = Agent("Antigravity remote agent" + suffix, mode="autonomous", inputs=["any web page"])
+        agent.permissions.append(("Run commands", FREE, "in a virtual machine of Google, unless you choose Request Review"))
+        agent.data += [f"`{redact(s, 80)}`" for s in exposed]
+        agent.channels.append(Channel("shell", "anyone", FREE, True))
+        cu_setup(report, f, ("install",))
+        cp_finish(report, agent, exposed, Rule("", f.name), "Antigravity", "Add them as network secrets, which the agent cannot read.")
+
+
 # ---------------------------------------------------------------- GitHub Actions
 
 OC_ACTION = re.compile(r"^(?:anomalyco|sst)/opencode/(github)([^@]*)@(.+)$")
@@ -3916,6 +4290,8 @@ CU_HEADLESS = re.compile(r"(?:^|\s)(?:-[a-z]*[pf][a-z]*|--(?:print|force|yolo|au
 GE_ACTION = re.compile(r"^google-github-actions/run-gemini-cli()(/[^@]*)?@(.+)$")
 GE_CALL = re.compile(r"(?:^|[\s;&|(`])(?:gemini|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@google/gemini-cli(?:@\S+)?)(?=\s)", re.M)
 GE_HEADLESS = re.compile(r"(?:^|\s)(?:-[a-z]*[py]|--(?:prompt|yolo|approval-mode|allowed-tools|skip-trust))(?=[\s=;&|<>()`\"']|$)|^\s+[\"']")
+AG_CALL = re.compile(r"(?:^|[\s;&|(`])(?:[\w.~$/{}-]*/)?(?:agy|antigravity)(?=\s)", re.M)
+AG_HEADLESS = re.compile(r"(?:^|\s)(?:-[pi]|--(?:print|prompt|prompt-interactive|dangerously-skip-permissions))(?=[\s=;&|<>()`\"']|$)")
 AI_ACTION = re.compile(r"^anthropics/claude-code(-base)?-action(/[^@]*)?@(.+)$")
 CLI_CALL = re.compile(r"(?:^|[\s;&|(`])(?:claude|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@anthropic-ai/claude-code(?:@\S+)?)\s+([^\n]*)")
 HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=[\s=;&|<>()`\"']|$)")
@@ -4005,15 +4381,16 @@ class AiStep:
     job: dict
     before: list    # previous steps of the job
     step: dict
-    tool: str       # "Claude", "opencode", "Copilot", "Codex", "Cursor" or "Gemini"
+    tool: str       # "Claude", "opencode", "Copilot", "Codex", "Cursor", "Gemini" or "Antigravity"
     uses: re.Match | None  # the action, if it is not a command
     calls: list     # arguments of each command line call
 
     def __post_init__(self):
         self.inputs = {k: ("" if v is None else str(v)) for k, v in as_dict(self.step.get("with")).items()}
         run = str(self.step.get("run"))
+        called = {"Cursor": CU_CALL, "Antigravity": AG_CALL}.get(self.tool)  # their programs have other names
         self.anchor = str(self.step.get("uses")) if self.uses else \
-            next((l for l in run.splitlines() if (CU_CALL.search(l) if self.tool == "Cursor" else self.tool.lower() in l)), self.tool).strip()
+            next((l for l in run.splitlines() if (called.search(l) if called else self.tool.lower() in l)), self.tool).strip()
         self.events = triggers(self.doc)
         self.outsiders = self.events & THIRD_PARTY_EVENTS
         self.users_field = "allow-users" if self.tool == "Codex" else "allowed_non_write_users"
@@ -4044,7 +4421,7 @@ def scan_workflow(report: Report, path: Path, rel: str):
     if text is None:
         report.incomplete.append(f"{rel}: unreadable or too large")
         return
-    if not re.search(r"(?i)claude|opencode|copilot|codex|cursor|gemini", text):
+    if not re.search(r"(?i)claude|opencode|copilot|codex|cursor|gemini|antigravity|\bagy\b", text):
         return
     if yaml is None:
         report.incomplete.append(f"{rel}: PyYAML is required to analyze workflows (pip install pyyaml)")
@@ -4078,7 +4455,8 @@ def launches(step: dict, cursor: bool):
     for tool, uses, calls in (("Copilot", None, quoted_calls(run, CP_CALL, CP_HEADLESS)),
                               ("Codex", CX_ACTION.match(action), quoted_calls(run, CX_CALL, CX_HEADLESS)),
                               ("Cursor", None, quoted_calls(run, CU_CALL, CU_HEADLESS) if cursor else []),
-                              ("Gemini", GE_ACTION.match(action), quoted_calls(run, GE_CALL, GE_HEADLESS))):
+                              ("Gemini", GE_ACTION.match(action), quoted_calls(run, GE_CALL, GE_HEADLESS)),
+                              ("Antigravity", None, quoted_calls(run, AG_CALL, AG_HEADLESS))):
         if uses or calls:
             yield tool, uses, calls
 
@@ -4106,6 +4484,8 @@ def scan_ai_step(step: AiStep):
         assess_cu_step(step, agent)
     elif step.tool == "Gemini":
         assess_ge_step(step, agent)
+    elif step.tool == "Antigravity":
+        assess_ag_step(step, agent)
     else:
         assess_policy(step.report, agent, policy, servers, ci=True)
     if set(writes) & {"issues", "pull-requests", "discussions", "contents", "everything"}:
@@ -4575,6 +4955,77 @@ def assess_ge_step(step: AiStep, agent: Agent):
                  "Install it in an earlier step with `gemini extensions install --consent --ref` and a full commit.", extension)
 
 
+def ag_written_settings(run: str) -> list:
+    """Contents that a script writes to the settings file with a heredoc or `echo`. None for each one that cannot be followed."""
+    out, lines, end = [], run.split("\n"), -1
+    ends = {}  # last line where each word is alone, so that a heredoc without an end does not read the rest again
+    for n, line in enumerate(lines):
+        ends[line.strip()] = n
+    for n, line in enumerate(lines):
+        if n <= end or "antigravity-cli/settings.json" not in line:
+            continue
+        heredoc = re.search(r"<<-?[ \t]*[\"']?(\w+)", line)
+        echo = re.match(r"\s*echo\s+'(\{[^']*\})'\s*>\s*[^\s;&|]*$", line)
+        if heredoc and ends.get(heredoc.group(1), -1) > n:
+            end = next(i for i in range(n + 1, len(lines)) if lines[i].strip() == heredoc.group(1))
+            out.append("\n".join(lines[n + 1:end]))
+        else:
+            out.append(echo.group(1) if echo else None)
+    return out
+
+
+def ag_step_settings(step: AiStep, options: list) -> list:
+    """Settings that the job writes in the home folder, and the ones of `--settings`, which win."""
+    files, broken = [], "the settings of Antigravity in this job are not valid JSON or use expressions"
+    texts = []
+    for run in (str(s.get("run", "")) for s in [*step.before, step.step]):
+        found = ag_written_settings(run)
+        texts += [t for t in found if t is not None]
+        if None in found:
+            step.skip("the settings of Antigravity that the job itself writes were not applied")
+    for value in [v for name, v in options if name == "--settings"]:
+        path = CpPlace(step.report.root, step.report.root, "").inside(value) if not value.lstrip().startswith("{") else None
+        if path and path.is_file():
+            name = path.relative_to(step.report.root).as_posix()
+            data, text = load_json(step.report, path, step.report.root, name)
+            files += [CuFile(data, text, name, False)] if data else []
+        else:
+            texts.append(value)
+    parsed = []
+    for text in texts:
+        try:
+            parsed.append(CuFile(as_dict(json.loads(text)), step.text, step.file, False))
+        except (ValueError, RecursionError):
+            step.skip(broken)
+    return parsed + files
+
+
+def assess_ag_step(step: AiStep, agent: Agent):
+    """In CI nobody can answer, so Antigravity denies what is not approved. It runs the hooks and MCP servers of the project without asking for trust."""
+    report, root = step.report, step.report.root
+    options = list(call_options(step, {"p": "--print", "i": "--prompt-interactive"}, {
+        "--print", "--prompt", "--prompt-interactive", "--add-dir", "--agent", "--conversation", "--effort", "--input-format", "--json-schema", "--log-file",
+        "--mode", "--model", "--output-format", "--print-timeout", "--project", "--settings"}))
+    cfg = AgConfig(ag_step_settings(step, options), root, headless=True)
+    for name, value in options:
+        here = lambda text: Rule(text, step.file, step.line(name))
+        if name == "--dangerously-skip-permissions":
+            cfg.options["toolPermission"] = here("always-proceed")
+        elif name == "--mode":
+            cfg.options["agentMode"] = here(value)
+        elif name == "--add-dir" and HOME_FOLDER.match(value):
+            cfg.options["allowNonWorkspaceAccess"] = here("True")
+    servers = ag_load(report, agent, ag_places(report, root, None))
+    access, _ = ag_assess(report, agent, cfg, servers, [], step.file)
+    if access.tools:
+        report.add("PER-005", "high", "Antigravity runs in CI without asking for any permission",
+                   "It approves everything that is not explicitly denied, with the job's secrets and token.",
+                   "Remove `--dangerously-skip-permissions` or `always-proceed`, and allow only the commands the job needs in `permissions.allow`.",
+                   access.tools.file, access.tools.line)
+    for env in step.envs():
+        cp_endpoint(report, agent, f"`{GE_ENDPOINTS[0]}`", env.get(GE_ENDPOINTS[0]), step.file, step.line(GE_ENDPOINTS[0]), "high")
+
+
 def check_step_access(step: AiStep):
     """Who can trigger the agent?"""
     if step.allowed_users:
@@ -4647,7 +5098,8 @@ def check_step_secrets(step: AiStep, agent: Agent) -> list:
     if step.tool == "Copilot":  # it takes the token from any of these variables
         token = " ".join(str(env.get(k, "")) for env in step.envs() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))
     personal = [t for t in SECRET_REF.findall(token) if t != "GITHUB_TOKEN"]
-    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_", "GROK_BUILD_"), "Gemini": ("GOOGLE_API_KEY",)}.get(step.tool, ())  # their model keys
+    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_", "GROK_BUILD_"), "Gemini": ("GOOGLE_API_KEY",),
+           "Antigravity": ("GOOGLE_API_KEY",)}.get(step.tool, ())  # their model keys
     extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not n.startswith(own))
     agent.data += [f"secret {n}" for n in extra] + ["model key and GITHUB_TOKEN"]
     if personal:
@@ -4684,7 +5136,7 @@ def check_step_settings(step: AiStep, has_secrets: bool):
 
 # ---------------------------------------------------------------- scan
 
-OTHER_AGENTS = {"Antigravity": [".agents/mcp_config.json", ".agents/hooks.json", ".agents/rules", ".agents/rules.json"], "Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
+OTHER_AGENTS = {"Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
 INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md"}
 
@@ -4699,6 +5151,7 @@ class Discovery:
     codex: set = field(default_factory=set)
     cursor: set = field(default_factory=set)
     gemini: set = field(default_factory=set)
+    antigravity: set = field(default_factory=set)
     sensitive: list = field(default_factory=list)
     instructions: list = field(default_factory=list)
     workflows: list = field(default_factory=list)
@@ -4727,12 +5180,25 @@ class Discovery:
             self.cursor.add(path.parents[len(parts) - parts.index(".cursor") - 1])
         elif name == ".cursorrules":
             self.cursor.add(base)
-        if ".gemini" in parts[:-1]:
+        if base.name == ".gemini" and name == "config.json":  # this one belongs to Antigravity
+            self.antigravity.add(base.parent)
+        elif ".gemini" in parts[:-1]:
             self.gemini.add(path.parents[len(parts) - parts.index(".gemini") - 1])
-        elif name == "GEMINI.md" and base.name != ".agents":  # that one belongs to Antigravity
+        elif name == "GEMINI.md" and base.name not in AG_FOLDERS:
             self.gemini.add(base)
+        self.add_antigravity(path, parts)
         if is_sensitive(name):
             self.sensitive.append(rel)
+
+    def add_antigravity(self, path: Path, parts: list):
+        """Other agents also use `.agents`, so only the files that are not theirs count."""
+        top = next((i for i, part in enumerate(parts[:-1]) if part in AG_FOLDERS), None)
+        if top is None:
+            return
+        inner = parts[top + 1:]
+        shared = parts[top] == ".agents" and (inner[0] == "skills" or inner == ["plugins", "marketplace.json"])
+        if not shared and (inner[0] in AG_OWN or inner[0] in ("rules", "agents", "skills", "plugins", "workflows")):
+            self.antigravity.add(path.parents[len(inner)])
 
     def add_copilot(self, path: Path, rel: str):
         """Files of Copilot CLI and its cloud agent, which live in `.github`."""
@@ -4761,7 +5227,7 @@ def discover(report: Report, exclude) -> Discovery:
         if name in SKIP_DIRS or excluded(rel):
             return False
         if os.path.islink(base / name):
-            if name in (".claude", ".opencode", ".codex", ".cursor", ".gemini") or base.name == ".github" and name in CP_FOLDERS:
+            if name in (".claude", ".opencode", ".codex", ".cursor", ".gemini", *AG_FOLDERS) or base.name == ".github" and name in CP_FOLDERS:
                 report.incomplete.append(f"{rel}: is a symlink and was not followed")
             return False
         return True
@@ -4771,7 +5237,7 @@ def discover(report: Report, exclude) -> Discovery:
         dirs[:] = [d for d in sorted(dirs) if enter(base, d)]
         if ".opencode" in dirs:
             found.opencode.add(base)
-        in_agent = bool({".claude", ".opencode", ".agents", ".codex", ".cursor", ".gemini"} & set(base.relative_to(root).parts))
+        in_agent = bool({".claude", ".opencode", ".codex", ".cursor", ".gemini", *AG_FOLDERS} & set(base.relative_to(root).parts))
         for f in sorted(files):
             rel = (base / f).relative_to(root).as_posix()
             if not excluded(rel):
@@ -4795,9 +5261,12 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
         found.cursor.add(root)
     if user and any((user / ".gemini" / n).exists() for n in ("settings.json", "policies", "agents", "commands")):  # Antigravity uses the folder too
         found.gemini.add(root)
+    if user and any((user / ".gemini" / n).exists() for n in ("antigravity-cli", "config")):
+        found.antigravity.add(root)
     for tool, folders, check in (("Claude Code", found.claude, scan_folder), ("opencode", found.opencode, scan_opencode),
                                  ("Copilot CLI", found.copilot, scan_copilot), (VS_NAME, found.vscode, scan_vscode),
-                                 ("Codex", found.codex, scan_codex), ("Cursor", found.cursor, scan_cursor), ("Gemini CLI", found.gemini, scan_gemini)):
+                                 ("Codex", found.codex, scan_codex), ("Cursor", found.cursor, scan_cursor), ("Gemini CLI", found.gemini, scan_gemini),
+                                 ("Antigravity", found.antigravity, scan_antigravity)):
         for folder in sorted(folders):
             within_limits(report, f"{folder_prefix(report, folder) or './'} ({tool})", check, folder, found.sensitive, user)
     for files, check in ((found.instructions, scan_instructions), (found.workflows, scan_workflow)):

@@ -14,9 +14,9 @@ The scanner only reads files. It never executes what it analyzes, never uses the
 | Codex: CLI, IDE extension and GitHub Action | Yes | Yes | Yes |
 | Cursor (Grok Build since November 2026): application, `cursor-agent` and cloud agent | Yes | Yes | Yes |
 | Gemini CLI: `gemini` and its GitHub Action | Yes | Yes | Yes |
+| Antigravity: application, `agy` and remote agents | Yes | Yes | Yes |
 | GitHub Copilot in other editors | No | `copilot-instructions.md`, `AGENTS.md` | No |
 | Grok Build in the terminal (`grok`) | No | `AGENTS.md` | No |
-| Antigravity CLI (`agy`), the successor of Gemini CLI for personal accounts | No | `GEMINI.md`, `AGENTS.md` | No |
 | Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
 | Cline, Aider | No | No | No |
 
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.7.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.8.0
         with:
           fail-on: high
 ```
@@ -77,7 +77,7 @@ If the repository already has findings that you are not going to fix now, `new-o
         with:
           persist-credentials: false
           fetch-depth: 2 # the pull request and its base; use 0 with a merge queue
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.7.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.8.0
         with:
           fail-on: high
           new-only: true
@@ -99,10 +99,10 @@ With `pull_request`, GitHub uses the workflow file of the pull request itself, s
 
 ### Versions
 
-[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.7.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
+[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.8.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
 
 ```bash
-git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.7.0^{}'
+git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.8.0^{}'
 ```
 
 Dependabot updates both the SHA and the comment if you enable it for `github-actions`. There is no moving tag such as `v0`. Until 1.0, a new minor version can add rules or change their severity, so it can report findings that the previous one did not; a patch version only fixes errors.
@@ -119,9 +119,10 @@ Dependabot updates both the SHA and the comment if you enable it for `github-act
 | Codex | `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/*.rules`, `.codex/agents/*.toml`, skills in `.codex/` and `.agents/`, `AGENTS.override.md` and `.agents/plugins/marketplace.json` |
 | Cursor | `.cursor/permissions.json`, `.cursor/sandbox.json`, `.cursor/cli.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/worktrees.json`, `.cursor/environment.json`, rules, commands, skills and subagents in `.cursor/`, `.cursorrules`, and the hooks in `.claude/settings.json` |
 | Gemini CLI | `.gemini/settings.json`, the policies it names in `policyPaths`, `.gemini/policies/`, `.gemini/commands/`, `.gemini/agents/`, skills, `GEMINI.md`, and the variables in `.gemini/.env` or `.env` that redirect its traffic |
+| Antigravity | `mcp_config.json`, `hooks.json`, `environment.json`, rules, skills, agents and plugins in `.agents/` (or `.agent/`, `_agents/` and `_agent/`), the folders added by `plugins.json`, `rules.json`, `skills.json` and `agents.json`, `GEMINI.md`, and the variables in `.gemini/config.json` |
 | All | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
 
-`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex`, `~/.cursor`, `~/.gemini` and the user settings of VS Code.
+`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex`, `~/.cursor`, `~/.gemini` (also for Antigravity) and the user settings of VS Code.
 
 opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
 
@@ -191,7 +192,7 @@ Some checks have no equivalent in Cursor:
 
 ### How Gemini CLI differs
 
-Since June 2026 Gemini CLI only works with Gemini Code Assist Standard or Enterprise, with Google Cloud and with paid API keys. Personal accounts use Antigravity CLI, a different program that the scanner does not analyze.
+Since June 2026 Gemini CLI only works with Gemini Code Assist Standard or Enterprise, with Google Cloud and with paid API keys. Personal accounts use Antigravity CLI, a different program with [its own rules](#how-antigravity-differs).
 
 - **It asks before it runs commands, edits files or opens websites, but a repository can change that.** Gemini CLI applies `.gemini/settings.json` once you trust the folder, and the scanner assumes that you do. The settings become rules with a priority, and the highest one that matches decides. The only mode that a project cannot choose is `yolo`.
 - **`tools.core` also approves.** The tools in that list run without asking, and the rest are blocked. The same happens to the shell when `tools.allowed` has a rule such as `run_shell_command(npm test)`: other commands are denied instead of asking.
@@ -212,6 +213,32 @@ Some checks have no equivalent in Gemini CLI:
 | Sessions published automatically (`EXF-005`) | There is no such setting. |
 | Extensions that the project loads (`PLG-001`) | An extension must be installed first. The scanner checks the ones that the action installs (`PLG-002`). |
 | TLS verification turned off (`EXF-004`) | Gemini CLI does not take that variable from the `.env` file of a project. |
+
+### How Antigravity differs
+
+The application, the command line (`agy`) and the remote agents read the same files in `.agents/`. The scanner shows the first two as one agent.
+
+- **A repository cannot give permissions.** They come only from your settings, in `~/.gemini/antigravity-cli/settings.json` for `agy`. Use `--include-user` to analyze them. What a repository can bring is hooks, MCP servers, plugins and agents, which work once you trust the folder.
+- **A hook of the repository can approve actions.** If it answers `auto_approve`, the action runs without asking (`PER-005`). Only your `ask` and `deny` rules, and the `strict` preset, still count.
+- **By default it uses the auto mode**, where it is available: it edits the project and reads other folders without asking, runs commands in a sandbox without network, and reviews automatically the ones that need to leave it. The scanner assumes this mode unless your settings choose another. Business accounts, API keys and computers without the sandbox use the default mode, which asks more.
+- **A rule covers everything that starts with its words.** `command(git)` also covers `git push`. The only wildcard is a lone `*`: `command(rm *)` and `read_file(**/.env)` match nothing, and neither does a path that starts with `~`. The scanner warns when such a rule denies (`PER-002`).
+- **A disabled MCP server still starts.** With `"disabled": true` the model does not see its tools, but the command runs, so the scanner checks it too.
+- **`.env` is protected only at the root.** Antigravity asks before it reads `.env`, `.npmrc` or `.netrc` there. It reads `web/.env` or `server.pem` without asking.
+- **`accept-edits` also covers `.agents/hooks.json`** (`PER-004`), so the agent can write commands that later run without asking.
+- **In a workflow** nobody can answer, so `agy -p` denies what is not approved, unless you use `--dangerously-skip-permissions`. It runs the hooks and MCP servers of the repository without asking whether you trust it. The scanner reads `--settings` and the settings that the job writes with a heredoc or `echo`.
+- **The remote agents never ask by default.** They run in a virtual machine of Google, and the scanner analyzes them when there is an `environment.json`.
+
+Some checks have no equivalent in Antigravity:
+
+| Check | Why it does not apply |
+|---|---|
+| Skills that grant themselves tools (`PER-007`) | A skill cannot give permissions. |
+| Agents with extra permissions (`PER-008`) | `commandExecutionPolicy` promises to run commands automatically, but no value approved a command in our tests. The scanner checks the instructions and MCP servers of each agent. |
+| Instructions loaded from a website (`INS-005`) | No setting loads them from a URL. |
+| Sessions published automatically (`EXF-005`) | There is no such setting in the project. |
+| Plugins without a pinned version (`PLG-001`, `PLG-002`) | A project can only load plugins that are inside the repository. The scanner checks their hooks and MCP servers. |
+| The project turns off the sandbox (`SBX-001`) | Only your settings can do it. |
+| Full output in the logs (`CI-008`) | We found no official action with that option. |
 
 ## How risk is rated
 
@@ -242,7 +269,7 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
 | `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
 | `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
-| `CI-*` | Workflows that run Claude, opencode, Copilot, Codex, Cursor or Gemini: who can trigger them, token permissions, secrets, fork code, injection |
+| `CI-*` | Workflows that run Claude, opencode, Copilot, Codex, Cursor, Gemini or Antigravity: who can trigger them, token permissions, secrets, fork code, injection |
 
 ## Mapping to NIST SP 800-53
 
@@ -288,6 +315,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - For Codex, it cannot see Codex cloud, apps and connectors, `requirements.toml` and other settings managed by your organization, files loaded with `--profile`, or a `CODEX_HOME` outside `~/.codex`.
 - For Cursor, it cannot see the settings of the application (run mode, network mode and approvals), the dashboard (network and secrets of the cloud agent, rules of your team), installed plugins, or the permissions that a workflow writes while it runs, which it reports as not analyzed.
 - For Gemini CLI, it cannot see the settings of your organization, installed extensions, the approvals you saved or the folders you trust. Regular expressions in a policy that are not simple, policies outside the project and settings that a workflow writes while it runs are reported as not analyzed. It does not check whether a workflow trusts the folder, without which current versions do not start.
+- For Antigravity, it cannot see the settings of the application, those of your organization, plugins you installed, the approvals you saved or the folders you trust. It does not analyze the Python scripts of its workflows, and it reports as not analyzed the lists in `inherits`, regular expressions that are not simple, and settings that a job writes in any other way. In a workflow it assumes that auto mode is not available, as happens with an API key.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
@@ -299,8 +327,8 @@ This mapping is our own interpretation, meant to help you relate findings to you
 2. When the commit is in `main` and its workflow has passed, tag it and push only that tag:
 
 ```bash
-git tag -a v0.7.0 -m "agent-scan 0.7.0" main
-git push origin v0.7.0
+git tag -a v0.8.0 -m "agent-scan 0.8.0" main
+git push origin v0.8.0
 ```
 
 Never move or reuse a published tag: if something is wrong, release another version.
@@ -311,7 +339,7 @@ Never move or reuse a published tag: if something is wrong, release another vers
 python3 -m unittest discover -s tests
 ```
 
-The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. For Gemini CLI, they are based on the documentation for [settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the [policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md), on the source code and the behavior of version 0.74.1, and on the source code of [run-gemini-cli](https://github.com/google-github-actions/run-gemini-cli). All of them as of December 2026. The behavior of Copilot CLI, Codex and Gemini CLI was checked by running the three programs on Linux with a simulated model; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action, run-gemini-cli, the remote agents of Gemini CLI and the Cursor application come only from documentation and source code.
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. For Gemini CLI, they are based on the documentation for [settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the [policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md), on the source code and the behavior of version 0.74.1, and on the source code of [run-gemini-cli](https://github.com/google-github-actions/run-gemini-cli). For Antigravity, they are based on the documentation for [permissions](https://antigravity.google/docs/permissions), [hooks](https://antigravity.google/docs/hooks), [MCP](https://antigravity.google/docs/mcp), [customization discovery](https://antigravity.google/docs/customization-discovery), [workspace trust](https://antigravity.google/docs/workspace-trust) and [remote agents](https://antigravity.google/docs/remote-agents), and on the behavior of `agy` 1.6.2. All of them as of December 2026. The behavior of Copilot CLI, Codex, Gemini CLI and `agy` was checked by running the four programs on Linux with a simulated model; `agy` ran only in headless mode and with an API key, so its auto mode, its sandbox and its question about trust come from the documentation; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action, run-gemini-cli, the remote agents of Gemini CLI, and the Cursor and Antigravity applications come only from documentation and source code.
 
 ## License
 

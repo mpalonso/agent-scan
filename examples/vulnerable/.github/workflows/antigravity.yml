@@ -1,0 +1,14 @@
+name: Antigravity
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  answer:
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          agy -p "Answer this comment: ${{ github.event.comment.body }}" \
+            --settings '{"modelProvider": "gemini"}' --dangerously-skip-permissions

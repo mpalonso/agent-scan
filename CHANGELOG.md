@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+Support for three more agents, each with its MCP servers, hooks, instructions and workflows:
+
+- Cursor, called Grok Build since November 2026: the application, `cursor-agent` and the cloud agent.
+- Gemini CLI: `gemini`, its policies and its GitHub Action.
+- Antigravity, the successor of Gemini CLI for personal accounts: the application, `agy` and the remote agents.
+
+If your repository has files of these agents, this version can report findings that 0.7.0 did not.
+
 ## 0.7.0
 
 First version with a tag.
