@@ -5531,6 +5531,14 @@ class Discovery:
                 self.instructions.append((path, rel))
 
 
+def is_empty(folder: Path) -> bool:
+    """Whether the folder has nothing inside. One that cannot be read counts as if it had something."""
+    try:
+        return not os.listdir(folder)
+    except OSError:
+        return False
+
+
 def discover(report: Report, exclude) -> Discovery:
     root, found = report.root, Discovery(claude={report.root})
 
@@ -5553,7 +5561,7 @@ def discover(report: Report, exclude) -> Discovery:
     for cur, dirs, files in os.walk(root, onerror=failed):
         base = Path(cur)
         dirs[:] = [d for d in sorted(dirs) if enter(base, d)]
-        if ".opencode" in dirs:
+        if ".opencode" in dirs and not is_empty(base / ".opencode"):  # agent-guard creates it empty, so that nobody else does
             found.opencode.add(base)
         in_agent = bool({".claude", ".opencode", ".codex", ".cursor", ".gemini", *AG_FOLDERS} & set(base.relative_to(root).parts))
         for f in sorted(files):

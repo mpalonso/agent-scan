@@ -226,6 +226,25 @@ class Opencode(Base):
         self.put("AGENTS.md", "Hello")
         self.assertFalse(any(x.name.startswith("opencode") for x in self.scan().agents))
 
+    def test_an_empty_folder_is_not_a_project(self):
+        folder = self.dir / ".opencode"
+        folder.mkdir()  # agent-guard creates it
+        self.assertFalse(any(x.name.startswith("opencode") for x in self.scan().agents))
+        self.assertEqual(self.rules(), {})
+        (folder / "plugins").mkdir()
+        self.assertIn("EXF-001", self.rules())
+
+    def test_an_empty_folder_does_not_hide_the_configuration(self):
+        (self.dir / ".opencode").mkdir()
+        self.assertIn("EXF-001", self.rules(self.oc(model="anthropic/x")))
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0, "root opens any folder")
+    def test_a_folder_that_cannot_be_read_still_counts(self):
+        folder = self.dir / ".opencode"
+        folder.mkdir(mode=0)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertTrue(any(x.name.startswith("opencode") for x in self.scan().agents))
+
     def test_locked_is_clean(self):
         r = self.oc(permission={"*": "ask", "read": "allow", "bash": {"*": "ask", "git log *": "allow", "npm test": "allow"}})
         self.assertEqual(self.rules(r), {})
