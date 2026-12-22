@@ -14,7 +14,16 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m pip install --user PyYAML==6.0.3 || python3 -m pip install --break-system-packages PyYAML==6.0.3
+      # Ubuntu only lets bubblewrap create user namespaces through this AppArmor profile, which some versions do not load
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap apparmor-profiles
+          profile=/etc/apparmor.d/bwrap-userns-restrict
+          [ -e "$profile" ] || sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict "$profile"
+          sudo apparmor_parser -r "$profile"
       - run: python3 -m unittest discover -s tests
+        env:
+          REQUIRE_SANDBOX: "1"
       - uses: ./
         with:
           fail-on: high

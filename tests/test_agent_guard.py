@@ -16,7 +16,9 @@ import agent_guard as g  # noqa: E402
 import agent_scan  # noqa: E402
 
 SECRET = "S3CRET-123456"
-needs_sandbox = unittest.skipIf(g.hides_secrets(), f"secrets cannot be hidden here: {g.hides_secrets()}")
+PROBLEM = g.hides_secrets()
+REQUIRED = os.environ.get("REQUIRE_SANDBOX") == "1"  # the workflow sets it, so that these tests are never skipped there
+needs_sandbox = unittest.skipIf(PROBLEM and not REQUIRED, f"secrets cannot be hidden here: {PROBLEM}")
 
 
 class Base(unittest.TestCase):
@@ -140,6 +142,12 @@ class Answers(Base):
         done = subprocess.run([sys.executable, str(ROOT / "agent_guard.py"), "claude"], input="{", text=True, capture_output=True, env=self.env)
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(done.stdout, "")
+
+
+class Sandbox(unittest.TestCase):
+    @unittest.skipUnless(REQUIRED, "only where the sandbox is required")
+    def test_it_is_available(self):
+        self.assertEqual(PROBLEM, "")
 
 
 @needs_sandbox
