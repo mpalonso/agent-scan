@@ -10,8 +10,9 @@ The scanner only reads files. It never executes what it analyzes, never uses the
 |---|---|---|---|
 | Claude Code | Yes | Yes | Yes |
 | opencode | Yes | Yes | Yes |
+| GitHub Copilot: CLI, VS Code and cloud agent | Yes | Yes | Yes |
 | Cursor | No | `.cursorrules`, `*.mdc`, `AGENTS.md` | `.cursor/mcp.json` |
-| GitHub Copilot | No | `copilot-instructions.md`, `AGENTS.md` | `.vscode/mcp.json` |
+| GitHub Copilot in other editors | No | `copilot-instructions.md`, `AGENTS.md` | No |
 | Codex | No | `AGENTS.md` | No |
 | Gemini CLI | No | `GEMINI.md` | No |
 | Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
@@ -70,11 +71,31 @@ Use `pull_request`, not `pull_request_target`: the scanner does not need secrets
 |---|---|
 | Claude Code | `.claude/settings.json`, `.claude/settings.local.json`, hooks, skills, commands, subagents and `.mcp.json` |
 | opencode | `opencode.json(c)`, `.opencode/opencode.json(c)`, agents, commands, skills, plugins and custom tools in `.opencode/` |
-| Both | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
+| Copilot CLI | `.github/copilot/settings.json`, `.github/copilot/settings.local.json`, `.github/hooks/`, `.mcp.json`, `.github/mcp.json`, `.github/lsp.json`, custom agents, skills, instructions and extensions in `.github/`, and the hooks and plugins in `.claude/settings.json` |
+| Copilot in VS Code | `.vscode/settings.json`, `.vscode/mcp.json`, prompts in `.github/prompts/`, and the same hooks, `.mcp.json`, agents and instructions as Copilot CLI |
+| Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`, `.github/hooks/`, and the MCP servers of custom agents |
+| All | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
 
-`--include-user` adds `~/.claude`, `~/.claude.json` and `~/.config/opencode`.
+`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot` and the user settings of VS Code.
 
 opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
+
+### How Copilot differs
+
+- **Copilot CLI** asks before it acts, and a repository cannot change that: keys such as `defaultPermissionMode` or `allowedUrls` only work in your user settings, so the scanner ignores them in a project. What a repository can add is hooks, MCP servers, plugins, extensions and skills that approve the shell for themselves.
+- **In a workflow** nobody can answer, so Copilot CLI denies everything that its options do not allow. The scanner reads those options, such as `--allow-tool` and `--yolo`.
+- **In VS Code**, a project can approve commands and URLs in `.vscode/settings.json`. Terminal rules in a project apply to Local sessions; Copilot sessions use only the ones in your user settings.
+- **The cloud agent** never asks. GitHub limits its network with a firewall that does not work on self-hosted or Windows runners, and the scanner warns about them.
+
+Some opencode checks have no equivalent in Copilot:
+
+| Check | Why it does not apply |
+|---|---|
+| Agents with extra permissions (`PER-008`) | A custom agent can only reduce its tools. The scanner checks the MCP servers and hooks it brings instead. |
+| Instructions loaded from a website (`INS-005`) | No setting loads them from a URL. |
+| Sessions published automatically (`EXF-005`) | There is no such setting; the scanner looks for `--share-gist` in workflows. |
+| Model provider redirected by the project (`EXF-003`) | Only your user settings can do it. In a project, the scanner checks where VS Code sends telemetry. |
+| Blocking the reading of secrets (`DAT-001`) | A project cannot block it, so the finding appears only when the agent also has a way out. |
 
 ## How risk is rated
 
@@ -103,9 +124,9 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `SBX-*` | A sandbox the agent can leave |
 | `DAT-*`, `SEC-*` | Unprotected files with secrets and credentials hardcoded in the configuration |
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
-| `PLG-*` | opencode plugins that load on their own or have no pinned version |
+| `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
 | `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
-| `CI-*` | Workflows that run Claude or opencode: who can trigger them, token permissions, secrets, fork code, injection |
+| `CI-*` | Workflows that run Claude, opencode or Copilot: who can trigger them, token permissions, secrets, fork code, injection |
 
 ## Mapping to NIST SP 800-53
 
@@ -147,6 +168,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 
 - It analyzes permissions only for the agents marked in [Supported agents](#supported-agents).
 - It cannot see settings managed by your organization, installed Claude Code plugins, claude.ai connectors, approvals saved by opencode, `OPENCODE_*` variables on your machine or the options you use when you launch an agent by hand.
+- For Copilot, it cannot see the approvals you saved, the settings on GitHub.com (firewall, MCP servers and secrets of the cloud agent) or the policies of your organization. It reports GitHub Agentic Workflows (`*.lock.yml`) that use Copilot as not analyzed.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - "No findings" does not mean the agent is safe.
@@ -157,7 +179,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 python3 -m unittest discover -s tests
 ```
 
-The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), and on the [opencode permissions documentation](https://opencode.ai/docs/permissions), as of December 2026.
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help of Copilot CLI 1.0.129, as of December 2026.
 
 ## License
 

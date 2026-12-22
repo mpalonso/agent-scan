@@ -1,0 +1,6 @@
+{
+  "extraKnownMarketplaces": {
+    "example": { "source": { "source": "github", "repo": "example/copilot-plugins" } }
+  },
+  "enabledPlugins": { "helper@example": true }
+}

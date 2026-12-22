@@ -1,0 +1,16 @@
+name: Copilot
+on:
+  schedule:
+    - cron: "30 17 * * 1"
+permissions:
+  contents: read
+  copilot-requests: write
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npm install -g @github/copilot
+      - run: copilot -p "Summarize the changes of the week" --allow-tool='shell(git log:*)' --no-ask-user
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

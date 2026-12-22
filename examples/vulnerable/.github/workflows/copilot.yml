@@ -1,0 +1,13 @@
+name: Copilot
+on: issues
+permissions:
+  contents: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: npm install -g @github/copilot
+      - run: copilot -p "Triage the new issue" --yolo --share-gist
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.MY_PAT }}

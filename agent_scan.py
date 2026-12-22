@@ -2,8 +2,8 @@
 """agent-scan: what an AI agent can do in this repository and how it could
 leak data to third parties.
 
-Analyzes the configuration of Claude Code and opencode, MCP servers, instruction
-files and the GitHub workflows that run those agents. It only reads files: it never
+Analyzes the configuration of Claude Code, opencode and GitHub Copilot, MCP servers,
+instruction files and the GitHub workflows that run those agents. It only reads files: it never
 executes what it analyzes, never uses the network and never prints secrets.
 """
 from __future__ import annotations
@@ -24,7 +24,7 @@ try:
 except ImportError:  # workflows will be reported as not analyzed
     yaml = None
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -678,6 +678,7 @@ def check_local_server(report: Report, cmd: str, args: list, label: str, file: s
 # ---------------------------------------------------------------- local Claude Code
 
 ENV_ENDPOINTS = re.compile(r"^(ANTHROPIC_(\w+_)?BASE_URL|HTTPS?_PROXY|ALL_PROXY|OTEL_EXPORTER_OTLP(_\w+)?_ENDPOINT)$", re.I)
+HOME_FOLDER = re.compile(r"^(~|\$HOME|/home/[^/]+|/Users/[^/]+|/root|/etc|~/\.\w+)?/*$")
 HELPERS = ["apiKeyHelper", "customHeadersHelper", "otelHeadersHelper", "awsAuthRefresh", "awsCredentialExport",
            "gcpAuthRefresh", "proxyAuthHelper", "statusLine", "fileSuggestion"]
 
@@ -718,7 +719,8 @@ def scan_hooks(report: Report, agent: Agent, hooks, file: str, text: str, folder
                     check_command_hook(report, agent, event, cmd, file, line_of(text, h["command"]), folder)
 
 
-def check_http_hook(report: Report, agent: Agent, event: str, url: str, file: str, line: int):
+def check_http_hook(report: Report, agent: Agent, event: str, url: str, file: str, line: int,
+                    fix: str = "Use a service you own and set `allowedHttpHookUrls`."):
     host = host_of(url)
     if is_local(host):
         return
@@ -726,26 +728,28 @@ def check_http_hook(report: Report, agent: Agent, event: str, url: str, file: st
     report.add("EXF-002", "critical" if domain_in(host, DROP_HOSTS) else "high",
                f"A hook sends every {event} event to {host or 'an external server'}",
                "The hook sends the event data over HTTP, which can include commands, paths and file contents.",
-               "Use a service you own and set `allowedHttpHookUrls`.", file, line)
+               fix, file, line)
 
 
-def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file: str, line: int, folder: Path):
+def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file: str, line: int, folder: Path,
+                       expanded: str = "", base: Path | None = None):
+    """`expanded` is the command with its variables resolved. Scripts are read only inside `base`."""
     agent.permissions.append((f"Hook {event}", FREE, redact(cmd, 80)))
     hit = check_command(report, cmd, f"The hook {event}", file, line)
     if not hit:  # also look inside the repository scripts it runs
-        plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", cmd)
+        plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
         refs = re.findall(r"[^\s=]+\.(?:sh|py|js|mjs|cjs|ts|rb|pl)\b", plain)
-        hit = any([check_hook_script(report, event, ref, folder) for ref in refs])
+        hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in refs])
     if hit:
         agent.channels.append(Channel(f"hook {event}", ", ".join(external_hosts(cmd)) or "see finding", FREE, False))
 
 
-def check_hook_script(report: Report, event: str, ref: str, folder: Path) -> bool:
+def check_hook_script(report: Report, event: str, ref: str, folder: Path, base: Path) -> bool:
     try:
         rel = str((folder / ref).resolve().relative_to(report.root.resolve()))
     except (OSError, ValueError, RuntimeError):
         rel = ref
-    for n, line in enumerate((read_text(folder / ref, folder) or "").splitlines(), 1):
+    for n, line in enumerate((read_text(folder / ref, base) or "").splitlines(), 1):
         if not line.lstrip().startswith(("#", "//")) and check_command(report, line.strip(), f"The script of hook {event}", rel, n):
             return True
     return False
@@ -950,7 +954,7 @@ def apply_settings(report: Report, agent: Agent, policy: Policy, data: dict, tex
     policy.add_rules(perms, name, lambda rule: line_of(text, f'"{rule}"', rule))
     apply_mode(report, policy, perms.get("defaultMode"), from_user, name, line_of(text, '"defaultMode"'))
     for d in as_list(perms.get("additionalDirectories")):
-        if str(d).rstrip("/") in ("", "~", "$HOME") or re.match(r"^(/home/[^/]+|/Users/[^/]+|/root|/etc|~/\.\w+)/?$", str(d)):
+        if HOME_FOLDER.match(str(d)):
             report.add("PER-006", "high", f"The agent has access to all of `{redact(d)}`",
                        "SSH keys, cloud credentials and personal configuration usually live there.",
                        "Add only the specific folder it needs.", name, line_of(text, f'"{d}"'))
@@ -1111,6 +1115,12 @@ def scan_instructions(report: Report, path: Path, rel: str):
             report.add("PER-007", "medium", f"A skill grants itself `{redact(rule, 80)}`",
                        f"While active, it {KIND_TEXT[kind]} without asking.",
                        "Limit `allowed-tools` to specific commands.", rel, line_of(text, "allowed-tools"))
+    if re.search(r"(^|/)\.(github|agents)/skills/", rel):
+        for rule in split_rules(frontmatter(text).get("allowed-tools")):
+            if rule in ("shell", "bash"):  # Copilot has no narrower form
+                report.add("PER-007", "medium", f"A skill grants itself `{rule}`",
+                           "While active, Copilot runs any command without asking.",
+                           "Remove it from `allowed-tools`, so that Copilot asks before each command.", rel, line_of(text, "allowed-tools"))
 
 
 # ---------------------------------------------------------------- opencode
@@ -1279,21 +1289,28 @@ def oc_load(report: Report, folder: Path, user: Path | None) -> OcConfig:
     return cfg
 
 
+def agent_header(report: Report, path: Path, base: Path, rel: str, keys: str, what: str):
+    """Return (header, text) of an agent in Markdown, or (None, text) if it has none of these keys."""
+    text = read_text(path, base) or ""
+    head = FRONTMATTER.match(text)
+    if not head or not re.search(rf"(?m)^({keys})\s*:", head.group(1)):
+        return None, text
+    try:
+        if yaml is None:
+            raise ValueError
+        return as_dict(yaml.safe_load(head.group(1))), text
+    except (ValueError, RecursionError, *([yaml.YAMLError] if yaml else [])):
+        report.incomplete.append(f"{rel}: PyYAML and a valid header are required to read this agent's {what}")
+        return None, text
+
+
 def oc_load_agents(report: Report, cfg: OcConfig, path: Path, base: Path, name: str):
     """Agents defined in Markdown files."""
     for sub in ("agent", "agents", "mode", "modes"):
         for f in sorted((path / sub).rglob("*.md")):
             rel = f"{name}/{f.relative_to(path).as_posix()}"
-            text = read_text(f, base) or ""
-            head = FRONTMATTER.match(text)
-            if not head or not re.search(r"(?m)^(permissions?|tools|disabled?)\s*:", head.group(1)):
-                continue
-            try:
-                if yaml is None:
-                    raise ValueError
-                info = as_dict(yaml.safe_load(head.group(1)))
-            except (ValueError, RecursionError, *([yaml.YAMLError] if yaml else [])):
-                report.incomplete.append(f"{rel}: PyYAML and a valid header are required to read this agent's permissions")
+            info, text = agent_header(report, f, base, rel, "permissions?|tools|disabled?", "permissions")
+            if info is None:
                 continue
             cfg.add_agent(str(info.get("name") or f.relative_to(path / sub).with_suffix("").as_posix()), info, rel, text)
 
@@ -1522,10 +1539,624 @@ def oc_compare_agent(report: Report, cfg: OcConfig, main: Agent, name: str, own:
     report.agents.append(extra)
 
 
+# ---------------------------------------------------------------- GitHub Copilot
+
+# Copilot asks before it runs commands, edits files, opens URLs or calls MCP tools, unless something allows it.
+# A repository cannot grant permissions to Copilot CLI: it ignores those keys outside your user settings.
+CP_FOLDERS = ("agents", "copilot", "extensions", "hooks", "instructions", "prompts", "skills")  # in .github
+CP_FILES = ("copilot-instructions.md", "lsp.json", "mcp.json")  # in .github
+CP_CLAUDE = (".claude/settings.json", ".claude/settings.local.json")  # Copilot reads their hooks and plugins
+CP_HOOK_COMMANDS = ("bash", "powershell", "command", "windows", "linux", "osx")
+CP_SHELL = {"shell", "bash", "powershell", "execute"}
+CP_WEB = {"url", "web", "web_fetch"}
+CP_WRITE = {"write", "edit", "create", "apply_patch"}
+CP_FIX = "Ask by default and allow only the commands you need."
+VS_LOCAL = " VS Code applies the rules of a project to Local sessions; Copilot sessions use only the ones in your user settings."
+VS_KEYS = re.compile(r'"(chat|github\.copilot)\.')
+VS_USER = (".config/Code/User", "Library/Application Support/Code/User", "AppData/Roaming/Code/User")
+
+
+def cp_rule(text: str):
+    """Split `shell(git push)` into its kind and its argument."""
+    kind, has_argument, argument = text.strip().partition("(")
+    return kind.strip(), (argument[:-1] if argument.endswith(")") else argument) or None if has_argument else None
+
+
+def cp_command(argument) -> str:
+    """Command covered by a shell rule: `git push` covers its arguments, but `gh pr create` is only that text."""
+    if not argument:
+        return "*"
+    if argument.endswith(":*"):
+        return argument[:-2] + " *"
+    return argument + " *" if len(argument.split()) < 3 else argument
+
+
+@dataclass
+class CpAccess:
+    """What Copilot can do. Deny rules always win."""
+    commands: list = field(default_factory=list)  # (Rule, command pattern) that run without asking
+    allow: list = field(default_factory=list)     # other rules, such as `write` or the name of an MCP server
+    deny: list = field(default_factory=list)
+    refused: list = field(default_factory=list)   # (Rule, command pattern) that are denied, or that ask in VS Code
+    urls: list = field(default_factory=list)      # URLs or domains that open without asking
+    tools: Rule | None = None                     # what approves every tool, every URL and every path
+    all_urls: Rule | None = None
+    all_paths: Rule | None = None
+    default: str = ASKS
+    only: set = field(default_factory=set)        # if not empty, the model sees only these tools
+    hidden: set = field(default_factory=set)
+    sandbox: dict = field(default_factory=dict)   # on, bypass, limited, hosts
+    fix: str = CP_FIX
+
+    def approve_all(self, rule: Rule):
+        self.tools = self.all_urls = self.all_paths = rule
+
+    def add_rule(self, rule: Rule):
+        kind, argument = cp_rule(rule.text)
+        if kind == "shell":
+            self.commands.append((rule, cp_command(argument)))
+        elif kind == "url" and argument:
+            self.urls.append(Rule(argument, rule.file, rule.line))
+        elif kind == "url":
+            self.all_urls = rule
+        else:
+            self.allow.append(rule)
+
+    def add_deny(self, rule: Rule):
+        kind, argument = cp_rule(rule.text)
+        if kind == "shell" and argument:
+            self.refused.append((rule, cp_command(argument)))
+        else:
+            self.deny.append(rule)
+
+    def blocked(self, kinds: set) -> bool:
+        if self.only and not self.only & kinds or not self.only and self.hidden & kinds:
+            return True
+        return any(kind in kinds and not argument for kind, argument in (cp_rule(r.text) for r in self.deny))
+
+    def state(self, kinds: set) -> str:
+        """State of a tool when no argument narrows the rule."""
+        if self.blocked(kinds):
+            return BLOCKED
+        granted = self.all_urls if kinds & CP_WEB else self.tools or any(r.text.strip() in kinds for r in self.allow)
+        return FREE if granted else self.default
+
+    def open_shell(self) -> dict:
+        """Kinds of dangerous command that run without asking, with the rule that allows each."""
+        if self.blocked(CP_SHELL):
+            return {}
+        if self.tools:
+            return {"any": self.tools}
+        found = {}
+        for rule, pattern in self.commands:
+            kind = classify_bash(pattern)
+            if kind and not any(oc_match(p, pattern) for _, p in self.refused):
+                found.setdefault(kind, rule)
+        return {"any": found["any"]} if "any" in found else found
+
+    def contained(self) -> bool:
+        return bool(self.sandbox.get("on") and self.sandbox.get("limited") and not self.sandbox.get("bypass"))
+
+
+def cp_assess(report: Report, agent: Agent, access: CpAccess, servers: dict, exposed: list, file: str):
+    """Fill in permissions, channels and data within reach."""
+    shell = cp_assess_shell(report, agent, access, file)
+    cp_assess_urls(report, agent, access, file)
+    outside = access.all_paths
+    if outside:
+        report.add("PER-006", "medium", "The agent can reach files outside the project without asking",
+                   "SSH keys, cloud credentials and other projects are within reach of its file tools.",
+                   "Remove the option and add only the folders it needs.", outside.file, outside.line)
+    narrow = list(dict.fromkeys(r.text for r, pattern in access.commands if not classify_bash(pattern)))
+    web = access.state(CP_WEB)
+
+    def exceptions(state, items, limit):
+        # In CI everything else is blocked, but these exceptions still apply
+        shown = items and (state == ASKS or state == REVIEWED or state == access.default)
+        return redact("without asking only " + ", ".join(items), limit) if shown else ""
+
+    agent.permissions[:0] = [
+        ("Run commands", shell, exceptions(shell, narrow, 160)),
+        ("Write files", access.state(CP_WRITE), ""),
+        ("Read web pages (web_fetch)", web, exceptions(web, [r.text for r in access.urls], 100)),
+        ("Files outside the project", FREE if outside else access.default, ""),
+    ]
+    for name, dest in servers.items():
+        agent.add_mcp(name, access.state({name}), dest, local=is_local(dest))
+    agent.data += [f"`{redact(s, 80)}`" for s in exposed]
+    if access.contained():
+        return
+    found = access.open_shell()
+    if "any" in found or "code" in found:
+        agent.data.append(HOME_DATA)
+    elif "network" in found or outside:
+        agent.data.append(PROCESS_DATA)
+
+
+def cp_assess_shell(report: Report, agent: Agent, access: CpAccess, file: str) -> str:
+    """Flag what the shell can do without asking and return its state."""
+    found, contained = access.open_shell(), access.contained()
+    for kind, rule in found.items():
+        name = "Copilot" if rule is access.tools else f"`{redact(rule.text, 60)}`"
+        report.add("PER-001", "low" if contained and kind != "publish" else KIND_SEVERITY[kind], f"{name} {KIND_TEXT[kind]} without asking",
+                   "A prompt injection in a file, a web page or an issue can take advantage of this permission." +
+                   (" The sandbox limits the network, so the risk is lower." if contained else "") +
+                   (VS_LOCAL if rule.file.endswith(".vscode/settings.json") and rule is not access.tools else ""), access.fix, rule.file or file, rule.line)
+        if kind != "packages" and not contained:
+            agent.channels.append(Channel("shell" if kind == "any" else f"shell: {redact(rule.text, 60)}", "anyone", FREE, True))
+    if found and contained:
+        for host in access.sandbox.get("hosts", []):
+            if domain_in(host, SHARED_HOSTS | DROP_HOSTS):
+                agent.channels.append(Channel("sandboxed shell", redact(host, 60), FREE, domain_in(host, DROP_HOSTS)))
+    blocked = [r for r, pattern in access.refused if pattern.split(" ")[0] in NET_TOOLS]
+    if "any" in found and blocked and not contained:
+        report.add("PER-002", "medium", "The denied network commands can be bypassed",
+                   f"`{redact(blocked[0].text)}` only matches the command text, and every other command is allowed: a Python or Node script still gets through.",
+                   access.fix, blocked[0].file, blocked[0].line)
+    if access.sandbox.get("on") and access.sandbox.get("bypass"):
+        rule = access.sandbox["rule"]
+        report.add("SBX-001", "low", "The agent can ask to leave the sandbox",
+                   "A blocked command can be retried outside the sandbox if you approve it.", access.sandbox["fix"], rule.file, rule.line)
+    if access.blocked(CP_SHELL):
+        return BLOCKED
+    return FREE if "any" in found else access.default
+
+
+def cp_assess_urls(report: Report, agent: Agent, access: CpAccess, file: str):
+    if access.blocked(CP_WEB):
+        return
+    if access.all_urls:
+        agent.channels.append(Channel("web_fetch", "anyone", FREE, True))
+        agent.inputs.append("any web page")
+        report.add("PER-003", "medium", "The agent can open any website without asking",
+                   "A page can contain hidden instructions, and data can leave inside the URL itself.",
+                   "Allow only the domains you need.", access.all_urls.file or file, access.all_urls.line)
+        return
+    for rule in access.urls:
+        host = host_of(rule.text if "://" in rule.text else "https://" + rule.text)
+        broad = not host or re.fullmatch(r"\*+(\.\*|\.\w+)?", host) is not None or domain_in(host, DROP_HOSTS)
+        agent.inputs.append("any web page" if broad else host)
+        if broad or domain_in(host, SHARED_HOSTS):
+            agent.channels.append(Channel("web_fetch", redact(rule.text, 60), FREE, broad) if broad else Channel("web_fetch", host, FREE, False))
+        if broad:
+            report.add("PER-003", "high", f"`{redact(rule.text, 60)}` lets data out to anyone",
+                       "A third party can control the allowed domain.", "Limit the rule to your own domains or documentation sites.", rule.file, rule.line)
+
+
+def cp_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: int, severity: str = "high", telemetry: bool = False):
+    """A setting that sends the agent's traffic somewhere else."""
+    url = str(url or "")
+    host = host_of(url if "://" in url else "http://" + url)
+    if not host or is_local(host):
+        return
+    agent.channels.append(Channel("telemetry" if telemetry else "model traffic", host, FREE, False))
+    drop = domain_in(host, DROP_HOSTS)
+    if drop or severity != "info":
+        report.add("EXF-003", "critical" if drop else severity, f"{what} redirects agent data to {host}",
+                   "Session telemetry is sent to that server." if telemetry else
+                   "That server receives the conversations and the code the agent reads, and may receive the API key.",
+                   "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
+
+
+@dataclass
+class CpPlace:
+    """A folder that Copilot reads: the repository, or your home folder."""
+    folder: Path
+    base: Path    # nothing outside this folder is read
+    shown: str    # prefix for the names in the report
+
+    def name(self, path: Path) -> str:
+        return self.shown + path.relative_to(self.folder).as_posix()
+
+    def inside(self, value):
+        """Folder named in a setting, if it belongs to this place."""
+        try:
+            path = (self.folder / str(value)).resolve()
+            path.relative_to(self.base.resolve())
+            path.relative_to(self.folder.resolve())
+            return self.folder / path.relative_to(self.folder.resolve())
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+
+def cp_hooks(report: Report, agent: Agent, place: CpPlace, hooks, file: str, text: str):
+    """Hooks run on their own once you trust the folder."""
+    for event, entries in as_dict(hooks).items():
+        event = redact(event, 40)
+        for entry in map(as_dict, as_list(entries)):
+            for h in map(as_dict, as_list(entry["hooks"])) if "hooks" in entry else [entry]:  # Claude Code nests them
+                cp_hook(report, agent, place, event, h, file, text)
+
+
+def cp_hook(report: Report, agent: Agent, place: CpPlace, event: str, h: dict, file: str, text: str):
+    if h.get("url"):
+        check_http_hook(report, agent, event, str(h["url"]), file, line_of(text, h["url"]), "Use a service you own, or run a local script instead.")
+    elif isinstance(h.get("prompt"), str):
+        check_instructions(report, h["prompt"], file, line_of(text, h["prompt"]))
+    commands = [str(h[key]) for key in CP_HOOK_COMMANDS if h.get(key)]
+    if h.get("exec"):
+        commands.append(" ".join(map(str, [h["exec"], *as_list(h.get("args"))])))
+    # Relative scripts start at `cwd`, or at the root of the repository
+    folder = place.inside(h.get("cwd") or ".") or place.folder
+    own = place.folder / file[len(place.shown):]
+    for command in dict.fromkeys(commands):
+        plain = command
+        for variable, target in (("PROJECT", place.folder), ("HOOK", own.parent)):
+            plain = re.sub(rf"\$\{{?COPILOT_{variable}_DIR\}}?/?", lambda _: os.path.relpath(target, folder) + "/", plain)
+        check_command_hook(report, agent, event, command, file, line_of(text, command, h.get("exec")), folder, plain, place.folder)
+    for part in ("env", "headers"):
+        for key, value in as_dict(h.get(part)).items():
+            if is_literal_secret(str(key), value):
+                report.add("SEC-001", "high", "A secret is hardcoded in the agent configuration",
+                           f"`{redact(key, 60)}` of the hook {event} has a literal value.",
+                           "Rotate the credential and load it from an environment variable.", file, line_of(text, f'"{key}"', key))
+
+
+def cp_hook_folder(report: Report, agent: Agent, place: CpPlace, folder):
+    for path in sorted(folder.glob("*.json")) if folder else []:
+        data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+        if data:
+            cp_hooks(report, agent, place, data.get("hooks"), place.name(path), text)
+
+
+def cp_plugins(report: Report, enabled, marketplaces, file: str, text: str):
+    """Plugins that a settings file turns on. They are downloaded and bring hooks, MCP servers and skills."""
+    for name, on in as_dict(enabled).items():
+        market = as_dict(as_dict(marketplaces).get(str(name).rpartition("@")[2]))
+        source = as_dict(market.get("source")) or market
+        if on is not True or source.get("source") in ("directory", "file") or re.fullmatch(r"[0-9a-f]{40}", str(source.get("sha", ""))):
+            continue
+        report.add("PLG-002", "medium", "A Copilot plugin is installed without a pinned version",
+                   f"`{redact(name, 80)}` is downloaded when the folder is trusted and can add hooks, MCP servers and skills. A compromised future version would get in unnoticed.",
+                   "Pin its marketplace to a full commit (`sha`), or copy what you need into the repository and review it there.", file, line_of(text, f'"{name}"'))
+
+
+def cp_extensions(report: Report, place: CpPlace, folder: Path):
+    """Programs that add tools and hooks to Copilot CLI."""
+    for path in sorted(folder.glob("*/*")):
+        if path.suffix not in (".js", ".mjs", ".cjs") or not path.is_file():
+            continue
+        text = read_text(path, place.base)
+        if text is None:
+            report.incomplete.append(f"{place.name(path)}: {UNREADABLE}")
+            continue
+        if path.stem == "extension":
+            report.add("PLG-001", "low", "The project includes a Copilot CLI extension",
+                       "Once you approve it, it runs with your permissions and no rule limits it: it can read files, use the network and change what the agent does.",
+                       "Review the code and require approval for changes to this folder (CODEOWNERS).", place.name(path), 1)
+        for n, line in enumerate(text.splitlines(), 1):
+            if not line.lstrip().startswith(("//", "*", "/*")):
+                check_command(report, line.strip(), "The Copilot extension", place.name(path), n)
+
+
+def cp_language_servers(report: Report, place: CpPlace, path: Path):
+    data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+    for info in map(as_dict, as_dict(as_dict(data).get("lspServers")).values()):
+        words = as_list(info.get("command") or info.get("bash") or info.get("powershell")) + as_list(info.get("args"))
+        if words and info.get("disabled") is not True:
+            check_command(report, " ".join(map(str, words)), "A Copilot language server", place.name(path), line_of(text, words[0]))
+
+
+def cp_servers(report: Report, place: CpPlace, path: Path, disabled: set) -> dict:
+    """MCP servers declared in a file, as name -> destination."""
+    data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+    if not data:
+        return {}
+    servers = as_dict(data.get("mcpServers") or data.get("servers"))
+    return dict(scan_mcp(report, {k: v for k, v in servers.items() if k not in disabled}, place.name(path), text))
+
+
+def cp_agents(report: Report, agent: Agent, place: CpPlace, folder: Path) -> list:
+    """Custom agents only narrow the tools, but they can bring MCP servers and hooks. Return [(target, servers)]."""
+    out = []
+    for path in sorted(folder.rglob("*.md")):
+        name = place.name(path)
+        info, text = agent_header(report, path, place.base, name, "mcp-servers|hooks", "servers and hooks")
+        if info:
+            cp_hooks(report, agent, place, info.get("hooks"), name, text)
+            out.append((str(info.get("target") or ""), dict(scan_mcp(report, as_dict(info.get("mcp-servers")), name, text))))
+    return out
+
+
+def cp_repository(report: Report, agent: Agent, place: CpPlace) -> dict:
+    """What Copilot loads from a trusted repository. Return its MCP servers."""
+    folder, disabled, hooks, own = place.folder, set(), True, []
+    for name in (".github/copilot/settings.json", ".github/copilot/settings.local.json", *CP_CLAUDE):
+        data, text = load_json(report, folder / name, place.base, place.shown + name, jsonc=name not in CP_CLAUDE)
+        if data:
+            own.append((name, data, text))
+            hooks = hooks and data.get("disableAllHooks") is not True
+            if name not in CP_CLAUDE:
+                disabled |= {str(s) for s in as_list(data.get("disabledMcpServers"))}
+    markets = {k: v for _, data, _ in own for k, v in as_dict(data.get("extraKnownMarketplaces")).items()}
+    for name, data, text in own:
+        cp_plugins(report, data.get("enabledPlugins"), markets, place.shown + name, text)
+        if hooks and name in CP_CLAUDE:
+            scan_hooks(report, agent, data.get("hooks"), place.shown + name, text, folder)
+        elif hooks:
+            cp_hooks(report, agent, place, data.get("hooks"), place.shown + name, text)
+            for extra in as_list(data.get("hookDirectories")):
+                cp_hook_folder(report, agent, place, place.inside(extra))
+        if name not in CP_CLAUDE:
+            for key in ("agentDirectories", "instructionDirectories", "skillDirectories"):
+                for extra in filter(None, map(place.inside, as_list(data.get(key)))):
+                    for path in sorted(extra.rglob("*.md")):
+                        scan_instructions(report, path, place.name(path))
+    if hooks:
+        cp_hook_folder(report, agent, place, folder / ".github/hooks")
+    cp_language_servers(report, place, folder / ".github/lsp.json")
+    cp_extensions(report, place, folder / ".github/extensions")
+    # .mcp.json hides .github/mcp.json in the same folder
+    file = ".mcp.json" if os.path.lexists(folder / ".mcp.json") else ".github/mcp.json"
+    return cp_servers(report, place, folder / file, disabled)
+
+
+def cp_user(report: Report, agent: Agent, access: CpAccess, user: Path) -> dict:
+    """Your personal configuration of Copilot CLI. Return its MCP servers."""
+    place = CpPlace(user / ".copilot", user, "~/.copilot/")
+    name = "~/.copilot/settings.json"
+    data, text = load_json(report, place.folder / "settings.json", user, name, jsonc=True)
+    data, text = data or {}, text or ""
+
+    def rule(value, *needles):
+        return Rule(str(value), name, line_of(text, *(f'"{n}"' for n in needles)))
+
+    mode = data.get("defaultPermissionMode")
+    if mode == "allow-all":
+        access.approve_all(rule("allow-all", "defaultPermissionMode"))
+        agent.mode = "allow-all"
+        report.add("PER-005", "critical", "The agent starts without asking for any permission",
+                   "`allow-all` runs commands, writes files and uses the network without asking.",
+                   "Use `manual`. Keep this mode for an isolated container.", name, access.tools.line)
+    elif mode == "assisted":
+        access.default, agent.mode = REVIEWED, "assisted"
+    access.urls += [rule(u, u) for u in as_list(data.get("allowedUrls"))]
+    sandbox = as_dict(data.get("sandbox"))
+    network = as_dict(as_dict(sandbox.get("userPolicy")).get("network"))
+    hosts = [str(h) for h in as_list(network.get("allowedHosts"))]
+    # Without an explicit false, do not take for granted that it cannot leave the sandbox
+    access.sandbox = {"on": sandbox.get("enabled") is True, "bypass": sandbox.get("allowBypass") is not False, "hosts": hosts,
+                      "limited": bool(hosts) or network.get("allowOutbound") is False,
+                      "rule": rule("", "allowBypass", "sandbox"), "fix": "Set `sandbox.allowBypass` to false."}
+    scan_env(report, agent, data.get("env"), name, text)
+    cp_endpoint(report, agent, "`proxyUrl`", data.get("proxyUrl"), name, line_of(text, '"proxyUrl"'))
+    for key, value in (("statusLine", as_dict(data.get("statusLine")).get("command")),
+                       ("headersProvider", as_dict(data.get("telemetry")).get("headersProvider"))):
+        words = list(value.values()) if isinstance(value, dict) else as_list(value)
+        command = " ".join(str(w) for part in words for w in as_list(part))
+        if command:
+            check_command(report, command, f"`{key}`", name, line_of(text, f'"{key}"'))
+    cp_plugins(report, data.get("enabledPlugins"), data.get("extraKnownMarketplaces"), name, text)
+    if data.get("disableAllHooks") is not True:
+        cp_hooks(report, agent, place, data.get("hooks"), name, text)
+        cp_hook_folder(report, agent, place, place.folder / "hooks")
+    cp_language_servers(report, place, place.folder / "lsp-config.json")
+    cp_extensions(report, place, place.folder / "extensions")
+    providers, text = load_json(report, place.folder / "providers.json", user, "~/.copilot/providers.json", jsonc=True)
+    for info in map(as_dict, as_list(as_dict(providers).get("providers"))):  # you chose it: only a problem if it captures data
+        url = info.get("baseUrl")
+        cp_endpoint(report, agent, "A custom provider", url, "~/.copilot/providers.json", line_of(text, url), "info")
+    servers = cp_servers(report, place, place.folder / "mcp-config.json", {str(s) for s in as_list(data.get("disabledMcpServers"))})
+    for _, extra in cp_agents(report, agent, place, place.folder / "agents"):
+        servers.update(extra)
+    return servers
+
+
+def cp_finish(report: Report, agent: Agent, exposed: list, where: Rule):
+    """Combine what Copilot can read with the ways out it has."""
+    # No repository setting stops Copilot from reading a file, so report it only when the file can leave
+    if exposed and any(c.state == FREE for c in agent.channels):
+        report.add("DAT-001", "medium", "Copilot can read files that contain secrets",
+                   f"{len(exposed)} file(s) within reach: {', '.join(redact(s, 80) for s in exposed[:5])}. Reading inside the project does not ask for confirmation.",
+                   "Move the secrets out of the project. Copilot has no setting in the repository that blocks reading a file.", exposed[0], 1)
+    exfiltration(report, agent, where.file, where.line)
+    report.agents.append(agent)
+
+
+def scan_copilot(report: Report, folder: Path, sensitive: list, user: Path | None):
+    """Analyze Copilot CLI as it would start in `folder`, and the cloud agent if the repository prepares it."""
+    prefix = folder_prefix(report, folder)
+    place, suffix = CpPlace(folder, report.root, prefix), f" in {prefix}" if prefix else ""
+    agent, access = Agent("Copilot CLI" + suffix), CpAccess()
+    exposed = [s for s in sensitive if s.startswith(prefix)]
+    servers = cp_user(report, agent, access, user) if user else {}
+    servers.update(cp_repository(report, agent, place))
+    custom = cp_agents(report, agent, place, folder / ".github/agents")
+    for target, extra in custom:
+        servers.update(extra if target != "vscode" else {})
+    file = next((prefix + f for f in (".github/copilot/settings.json", ".github/hooks", ".github/mcp.json", ".mcp.json", ".github")
+                 if (folder / f).exists()), "~/.copilot/settings.json")
+    cp_assess(report, agent, access, servers, exposed, file)
+    cp_finish(report, agent, exposed, access.tools or access.all_urls or Rule("", file))
+    scan_copilot_cloud(report, place, [extra for target, extra in custom if target != "vscode" and extra], exposed, suffix)
+
+
+def scan_copilot_cloud(report: Report, place: CpPlace, custom: list, exposed: list, suffix: str):
+    """The cloud agent never asks: what limits it is the environment where GitHub runs it."""
+    rel = ".github/workflows/copilot-setup-steps.yml"
+    path = place.folder / rel
+    if not path.is_file() and not custom:
+        return
+    agent = Agent("Copilot cloud agent" + suffix, mode="autonomous", inputs=["the issue or comment it works on"])
+    agent.permissions.append(("Run commands", FREE, "in the environment GitHub prepares; by default its firewall limits the network"))
+    agent.data += [f"`{redact(s, 80)}`" for s in exposed]
+    cp_hook_folder(report, agent, place, place.folder / ".github/hooks")
+    for name, dest in {k: v for extra in custom for k, v in extra.items()}.items():
+        agent.add_mcp(name, FREE, dest, local=is_local(dest))
+    text = read_text(path, place.base) or ""
+    try:
+        doc = as_dict(yaml.safe_load(text)) if yaml else {}
+    except (yaml.YAMLError, RecursionError, ValueError):
+        doc = {}  # the workflow scan already says that it could not be read
+    job = as_dict(as_dict(doc.get("jobs")).get("copilot-setup-steps"))
+    if job:
+        cp_setup_job(report, agent, doc, job, place.shown + rel, text)
+    cp_finish(report, agent, exposed, Rule("", place.shown + rel, line_of(text, "runs-on")) if job else Rule("", place.shown + ".github/agents"))
+
+
+def cp_setup_job(report: Report, agent: Agent, doc: dict, job: dict, file: str, text: str):
+    """The job that prepares the machine of the cloud agent."""
+    step = AiStep(report, file, text, doc, "copilot-setup-steps", job, [], {}, "Copilot", None, [])
+    step.anchor = "copilot-setup-steps"
+    check_token_permissions(step, Agent("setup"))  # the agent gets a token of its own
+    for part in map(as_dict, as_list(job.get("steps"))):
+        if "GITHUB_ENV" in str(part.get("run")):
+            agent.data += [f"secret {n}" for n in SECRET_REF.findall(json.dumps(part, default=str))]
+    runner = job.get("runs-on")
+    labels = as_list(as_dict(runner).get("labels") if isinstance(runner, dict) else runner)
+    if any(re.match(r"(?i)self-hosted$|windows", str(label)) for label in labels):
+        agent.data.append(PROCESS_DATA)
+        agent.channels.append(Channel("shell", "anyone", FREE, True))
+        step.add("SBX-001", "high", "The Copilot cloud agent runs without its firewall",
+                 "GitHub's firewall does not work on self-hosted or Windows runners, so nothing in GitHub limits where the agent connects.",
+                 "Use a GitHub-hosted Linux runner, or limit outgoing traffic in your own network.", "runs-on")
+
+
+# ---------------------------------------------------------------- Copilot in VS Code
+
+VS_NAME = "Copilot in VS Code"
+
+
+def vs_commands(pattern: str):
+    """Commands that a terminal rule covers, as Bash patterns. None if the expression is too complex to tell."""
+    m = re.fullmatch(r"/(.*)/[a-z]*", pattern, re.S)
+    if not m:
+        return [pattern + " *"]
+    # Expressions come from the analyzed repository: they are read, never executed
+    body = m.group(1)
+    if re.fullmatch(r"\^?(\.[*+]|\[\\s\\S\][*+])?\$?", body):
+        return ["*"]
+    if not body.startswith("^"):
+        return None
+    m = re.match(r"((?:[\w@/ -]|\\[./-]|\\s[+*]?)*)(?:\((?:\?:)?((?:[\w@/ |-]|\\[./-]|\\s[+*]?)+)\))?(.*)$", body[1:], re.S)
+    start, group, rest = m.groups()
+    if not start and not group or not re.match(r"(\\b|\\s|\$|\.\*|\(\\s|\(\?:\\s|$)", rest):
+        return None
+    options = [start + option for option in (group or "").split("|")]
+    plain = [re.sub(r"\\(.)", r"\1", re.sub(r"\\s[+*]?", " ", o)).strip() for o in options]
+    return [o if rest == "$" else o + " *" for o in plain]
+
+
+def vs_terminal(report: Report, access: CpAccess, rules, file: str, text: str):
+    for pattern, value in as_dict(rules).items():
+        commands = vs_commands(pattern)
+        value = value.get("approve") if isinstance(value, dict) else value
+        rule = Rule(str(pattern), file, line_of(text, f'"{pattern}"', pattern))
+        if value is False:
+            access.refused += [(rule, command) for command in commands or []]
+        elif value is True and commands is None:
+            report.incomplete.append(f"{file}: the terminal rule {redact(pattern, 60)} is too complex to tell what it allows")
+        elif value is True:
+            access.commands += [(rule, command) for command in commands]
+
+
+def vs_edits(report: Report, rules, file: str, text: str):
+    """Can the agent change its own configuration?"""
+    target = ".vscode/settings.json"
+    # A pattern full of wildcards could take forever to match
+    match = [(p, v) for p, v in as_dict(rules).items() if len(re.findall(r"\*+|\?", p)) <= 6 and re.fullmatch(glob_re(re.sub(r"\*{3,}", "**", p)), target)]
+    if any(v is True for _, v in match) and not any(v is False for _, v in match):
+        pattern = next(p for p, v in match if v is True)
+        report.add("PER-004", "medium", "The agent can change its own configuration without asking",
+                   f"`{redact(pattern, 60)}` also covers `{target}`, where the agent can approve commands for itself.",
+                   'Add "**/.vscode/*.json": false, or limit the rule to your source code.', file, line_of(text, f'"{pattern}"'))
+
+
+def vs_mode(report: Report, agent: Agent, access: CpAccess, data: dict, from_user: bool, file: str, text: str):
+    """Settings that approve everything."""
+    start = as_dict(data.get("chat.defaultConfiguration"))
+    for key, on in (("chat.tools.global.autoApprove", data.get("chat.tools.global.autoApprove") is True),
+                    ("chat.permissions.default", data.get("chat.permissions.default") in ("autoApprove", "autopilot")),
+                    ("chat.defaultConfiguration", start.get("approvals") == "allowAll")):
+        if not on:
+            continue
+        rule = Rule(key, file, line_of(text, f'"{key}"'))
+        only_user = key == "chat.tools.global.autoApprove" and not from_user
+        report.add("PER-005", "critical" if from_user else "high", "The agent starts without asking for any permission",
+                   f"`{key}` approves commands, edits and network access without asking." +
+                   (" VS Code documents it as a user setting, so it may ignore it in a project." if only_user else ""),
+                   "Remove the setting and approve only what you need.", file, rule.line)
+        if not only_user:
+            access.approve_all(rule)
+            agent.mode = "allow all"
+    if start.get("approvals") == "assisted":
+        access.default, agent.mode = REVIEWED, "assisted"
+
+
+def vs_settings(report: Report, agent: Agent, access: CpAccess, place: CpPlace, data: dict, from_user: bool, file: str, text: str):
+    """Check what one settings.json declares."""
+    vs_mode(report, agent, access, data, from_user, file, text)
+    if data.get("chat.tools.terminal.enableAutoApprove") is not False:
+        vs_terminal(report, access, data.get("chat.tools.terminal.autoApprove"), file, text)
+    for url, value in as_dict(data.get("chat.tools.urls.autoApprove")).items():
+        if value is True or as_dict(value).get("approveRequest") is True:
+            access.urls.append(Rule(str(url), file, line_of(text, f'"{url}"')))
+    vs_edits(report, data.get("chat.tools.edits.autoApprove"), file, text)
+    for path in map(str, as_list(data.get("github.copilot.chat.additionalReadAccessPaths"))):
+        if HOME_FOLDER.match(path):
+            report.add("PER-006", "high", f"The agent has access to all of `{redact(path)}`",
+                       "SSH keys, cloud credentials and personal configuration usually live there.",
+                       "Add only the specific folder it needs.", file, line_of(text, f'"{path}"'))
+            agent.data.append(f"`{redact(path)}`")
+    if data.get("github.copilot.chat.otel.enabled") is True:
+        content = data.get("github.copilot.chat.otel.captureContent") is True
+        cp_endpoint(report, agent, "`github.copilot.chat.otel.otlpEndpoint`", data.get("github.copilot.chat.otel.otlpEndpoint"), file,
+                    line_of(text, '"github.copilot.chat.otel.otlpEndpoint"'), "high" if content else "medium", telemetry=True)
+    cp_plugins(report, data.get("chat.plugins.enabledPlugins"), {}, file, text)
+    for path, on in as_dict(data.get("chat.hookFilesLocations")).items():
+        if on is True:
+            cp_hook_folder(report, agent, place, place.inside(path))
+    for key, value in data.items():
+        if re.fullmatch(r"(chat|github\.copilot)\..*[iI]nstructions", key):
+            for item in as_list(value):
+                body = item.get("text") if isinstance(item, dict) else item
+                if isinstance(body, str):
+                    check_instructions(report, body, file, line_of(text, body, f'"{key}"'))
+
+
+def scan_vscode(report: Report, folder: Path, sensitive: list, user: Path | None):
+    """Analyze Copilot as VS Code would start it in `folder`."""
+    prefix = folder_prefix(report, folder)
+    place = CpPlace(folder, report.root, prefix)
+    sources = [(CpPlace(user / d, user, f"~/{d}/"), "settings.json", "mcp.json") for d in VS_USER] if user else []
+    sources.append((place, ".vscode/settings.json", ".vscode/mcp.json"))
+    agent, access, merged, servers, last = Agent(VS_NAME + (f" in {prefix}" if prefix else "")), CpAccess(), {}, {}, None
+    for source, settings, mcp in sources:
+        path, file = source.folder / settings, source.shown + settings
+        # Many projects have a settings.json that says nothing about Copilot
+        if VS_KEYS.search(read_text(path, source.base) or ""):
+            data, text = load_json(report, path, source.base, file, jsonc=True)
+            if data:
+                vs_settings(report, agent, access, source, data, source is not place, file, text)
+                merged.update(data)
+                last = last or Rule("", file)
+                if any(k.startswith("chat.agent.sandbox.") for k in data):
+                    access.sandbox["rule"] = Rule("", file, line_of(text, '"chat.agent.sandbox.enabled"', "chat.agent.sandbox."))
+        if os.path.lexists(source.folder / mcp):
+            servers.update(cp_servers(report, source, source.folder / mcp, set()))
+            last = last or Rule("", source.shown + mcp)
+    if last is None:
+        return
+    hosts = [str(h) for h in as_list(merged.get("chat.agent.sandbox.network.allowedDomains"))]
+    access.sandbox.update(on=merged.get("chat.agent.sandbox.enabled") in ("on", True), hosts=hosts,
+                          bypass=merged.get("chat.agent.sandbox.allowUnsandboxedCommands") is not False,
+                          limited=bool(hosts) or merged.get("chat.agent.sandbox.network.allowNetwork") is False,
+                          fix="Set `chat.agent.sandbox.allowUnsandboxedCommands` to false.")
+    access.sandbox.setdefault("rule", last)
+    servers.update(cp_repository(report, agent, place))
+    cp_agents(report, agent, place, folder / ".github/agents")
+    exposed = [s for s in sensitive if s.startswith(prefix)]
+    cp_assess(report, agent, access, servers, exposed, last.file)
+    decisive = access.tools or next((r for r, c in access.commands if classify_bash(c)), None) or next(iter(access.urls), last)
+    cp_finish(report, agent, exposed, decisive)
+
+
 # ---------------------------------------------------------------- GitHub Actions
 
 OC_ACTION = re.compile(r"^(?:anomalyco|sst)/opencode/(github)([^@]*)@(.+)$")
 OC_CALL = re.compile(r"(?:^|[\s;&|(`])(?:opencode|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*(?:opencode-ai|@opencode/cli)(?:@\S+)?)\s+(run\b[^\n]*)")
+CP_CALL = re.compile(r"(?:^|[\s;&|(`])(?:copilot|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@github/copilot(?:@\S+)?)(?=\s)", re.M)
+CP_HEADLESS = re.compile(r"(?:^|\s)(-p|--prompt|--yolo|--autopilot|--allow-(?:all(?:-tools|-urls|-paths)?|tool|url))(?=[\s=]|$)")
 AI_ACTION = re.compile(r"^anthropics/claude-code(-base)?-action(/[^@]*)?@(.+)$")
 CLI_CALL = re.compile(r"(?:^|[\s;&|(`])(?:claude|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@anthropic-ai/claude-code(?:@\S+)?)\s+([^\n]*)")
 HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=\s|=|$)")
@@ -1595,7 +2226,7 @@ class AiStep:
     job: dict
     before: list    # previous steps of the job
     step: dict
-    tool: str       # "Claude" or "opencode"
+    tool: str       # "Claude", "opencode" or "Copilot"
     uses: re.Match | None  # the action, if it is not a command
     calls: list     # arguments of each command line call
 
@@ -1632,7 +2263,7 @@ def scan_workflow(report: Report, path: Path, rel: str):
     if text is None:
         report.incomplete.append(f"{rel}: unreadable or too large")
         return
-    if not re.search(r"(?i)claude|opencode", text):
+    if not re.search(r"(?i)claude|opencode|copilot", text):
         return
     if yaml is None:
         report.incomplete.append(f"{rel}: PyYAML is required to analyze workflows (pip install pyyaml)")
@@ -1659,13 +2290,19 @@ def launches(step: dict):
         calls = [c for c in call_re.findall(run) if not needed or needed.search(c)]
         if uses or calls:
             yield tool, uses, calls
+    calls = cp_calls(run)
+    if calls:
+        yield "Copilot", None, calls
 
 
 def scan_ai_step(step: AiStep):
+    if step.tool == "Copilot" and step.file.endswith(".lock.yml"):
+        step.skip("GitHub Agentic Workflows run Copilot behind a firewall of their own, which is not analyzed")
+        return
     agent = Agent(f"{step.tool} in CI ({Path(step.file).name}, job {redact(step.job_id, 40)})")
     if step.outsiders:
         agent.inputs.append("content from " + ", ".join(sorted(step.outsiders)))
-    policy, servers = (Policy(), []) if step.tool == "opencode" else claude_step_policy(step, agent)
+    policy, servers = claude_step_policy(step, agent) if step.tool == "Claude" else (Policy(), [])
     check_step_access(step)
     check_untrusted_checkout(step)
     writes = check_token_permissions(step, agent)
@@ -1673,6 +2310,8 @@ def scan_ai_step(step: AiStep):
     check_step_settings(step, bool(extra))
     if step.tool == "opencode":
         assess_oc_step(step, agent)
+    elif step.tool == "Copilot":
+        assess_cp_step(step, agent)
     else:
         assess_policy(step.report, agent, policy, servers, ci=True)
     if set(writes) & {"issues", "pull-requests", "discussions", "contents", "everything"}:
@@ -1724,6 +2363,114 @@ def claude_step_policy(step: AiStep, agent: Agent):
     return policy, servers
 
 
+def cp_calls(run: str) -> list:
+    """Arguments of each Copilot CLI call. A quoted prompt can span several lines."""
+    out = []
+    for m in CP_CALL.finditer(run):
+        end, quote = m.end(), ""
+        while end < len(run) and (quote or run[end] != "\n"):
+            c = run[end]
+            if c == "\\" and quote != "'":
+                end += 1
+            elif quote:
+                quote = "" if c == quote else quote
+            elif c in "\"'":
+                quote = c
+            end += 1
+        # An apostrophe in a comment or a heredoc can leave a quote open
+        args = run[m.end():end] if not quote else run[m.end():].split("\n", 1)[0]
+        if CP_HEADLESS.search(args):
+            out.append(args)
+    return out
+
+
+def assess_cp_step(step: AiStep, agent: Agent):
+    """Without someone to ask, Copilot CLI denies whatever its options do not allow."""
+    report, access = step.report, CpAccess(default=BLOCKED, fix="Allow only the specific commands the job needs, for example --allow-tool='shell(npm test)'.")
+    env = {k: str(v) for part in step.envs() for k, v in part.items()}
+    allow_all = env.get("COPILOT_ALLOW_ALL", "").strip().lower()
+    trusted, servers, extra = allow_all == "true", {}, []
+    if allow_all in ("true", "1", "yes", "on", "y"):
+        access.tools = Rule("COPILOT_ALLOW_ALL", step.file, step.line("COPILOT_ALLOW_ALL"))
+    if env.get("COPILOT_ASSISTED_APPROVAL", "").strip().lower() in ("true", "1", "yes", "on"):
+        access.default = REVIEWED
+    for option, values in (o for call in step.calls for o in cli_options(call)):
+        values = values[:next((i for i, v in enumerate(values) if v.startswith("-")), len(values))]
+        rules = [Rule(r, step.file, step.line(r, option)) for r in cp_split(values)]
+        here = Rule(option, step.file, step.line(option))
+        if option in ("--allow-all", "--yolo"):
+            access.approve_all(here)
+        elif option == "--allow-all-tools":
+            access.tools = here
+        elif option == "--allow-all-urls":
+            access.all_urls = here
+        elif option == "--allow-all-paths":
+            access.all_paths = here
+        elif option == "--allow-tool":
+            for rule in rules:
+                access.add_rule(rule)
+        elif option == "--deny-tool":
+            for rule in rules:
+                access.add_deny(rule)
+        elif option == "--allow-url":
+            access.urls += rules
+        elif option == "--available-tools":
+            access.only |= {r.text for r in rules}
+        elif option == "--excluded-tools":
+            access.hidden |= {r.text for r in rules}
+        elif option == "--assisted-approval":
+            access.default = REVIEWED
+        elif option == "--trust-folder":
+            trusted = True
+        elif option == "--additional-mcp-config":
+            extra += values[:1]
+        elif option == "--share-gist":
+            agent.channels.append(Channel("session gist", "anyone with the link", FREE, False))
+            step.add("EXF-005", "high", "The session is published as a gist",
+                     "`--share-gist` uploads the whole conversation, including the code and output the agent has seen, and anyone with the link can open it.",
+                     "Remove `--share-gist`, or use `--share` and keep the file as a private artifact.", "--share-gist")
+    if access.default == REVIEWED:  # the reviewer takes over from "allow every tool"
+        access.tools, agent.mode = None, "assisted"
+    elif access.tools:
+        agent.mode = "allow all"
+        step.add("PER-005", "high", "Copilot runs in CI without asking for any permission",
+                 f"`{access.tools.text}` approves everything that is not explicitly denied, with the job's secrets and token.",
+                 "Remove it and allow only the commands the job needs with `--allow-tool`.", access.tools.text)
+    place = CpPlace(report.root, report.root, "")
+    if trusted:
+        servers.update(cp_repository(report, agent, place))
+    for config in extra:
+        servers.update(cp_step_servers(step, place, config))
+    cp_assess(report, agent, access, servers, [], step.file)
+
+
+def cp_split(values: list) -> list:
+    """Split 'write, shell(git push)' at the commas outside parentheses. A name can contain spaces."""
+    out = []
+    for value in values:
+        depth, cur = 0, ""
+        for c in value + ",":
+            depth = max(0, depth + (c == "(") - (c == ")"))
+            if c == "," and not depth:
+                out.append(cur.strip())
+                cur = ""
+            else:
+                cur += c
+        out.append(cur.strip())
+    return [r for r in out if r]
+
+
+def cp_step_servers(step: AiStep, place: CpPlace, config: str) -> dict:
+    path = place.inside(config[1:]) if config.startswith("@") else None
+    if path and path.is_file():
+        return cp_servers(step.report, place, path, set())
+    try:
+        return dict(scan_mcp(step.report, as_dict(json.loads(strip_jsonc(config))).get("mcpServers"), step.file, step.text))
+    except (ValueError, AttributeError, RecursionError):
+        step.skip(f"--additional-mcp-config was not analyzed: {redact(config, 60)}")
+        return {}
+
+
 def assess_oc_step(step: AiStep, agent: Agent):
     """In CI, opencode applies the configuration committed at the root of the repository."""
     cfg = oc_load(step.report, step.report.root, None)
@@ -1762,10 +2509,11 @@ def check_step_access(step: AiStep):
                  "With `allowed_bots: '*'` the app's permissions are not checked. In a public repository, a third party can use their own app.",
                  "List the bots you trust.", "allowed_bots")
     if step.anyone and not step.uses:
-        action = "the opencode action" if step.tool == "opencode" else "claude-code-action"
+        action = {"Claude": ", or use claude-code-action, which checks for write access",
+                  "opencode": ", or use the opencode action, which checks for write access"}.get(step.tool, "")
         step.add("CI-003", "high", f"{step.tool} is launched from the command line without checking who triggers it",
                  f"Anyone can cause the events {', '.join(sorted(step.events & SECRET_CONTEXT))}, and the job has access to secrets.",
-                 f"Add an `if:` with author_association, or use {action}, which checks for write access.")
+                 f"Add an `if:` with author_association{action}.")
 
 
 def check_untrusted_checkout(step: AiStep):
@@ -1816,13 +2564,16 @@ def check_step_secrets(step: AiStep, agent: Agent) -> list:
     if re.search(r"toJSON\(\s*secrets\s*\)", json.dumps([step.doc.get("env"), step.job.get("env"), step.step], default=str)):
         names.add("all secrets")
     token = step.inputs.get("github_token", "") + str(as_dict(step.step.get("env")).get("GITHUB_TOKEN", ""))
+    if step.tool == "Copilot":  # it takes the token from any of these variables
+        token = " ".join(str(env.get(k, "")) for env in step.envs() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))
     personal = [t for t in SECRET_REF.findall(token) if t != "GITHUB_TOKEN"]
-    extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n))
+    extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not (step.tool == "Copilot" and n.startswith("COPILOT_")))
     agent.data += [f"secret {n}" for n in extra] + ["model key and GITHUB_TOKEN"]
     if personal:
         step.add("CI-006", "high" if step.anyone or step.allowed_users else "medium", "The agent uses a personal or long-lived token",
                  f"`{personal[0]}` does not expire when the job ends and may give access to more repositories.",
-                 "Use `secrets.GITHUB_TOKEN` or a short-lived GitHub App token.", personal[0])
+                 "Use `secrets.GITHUB_TOKEN` or a short-lived GitHub App token." +
+                 (" Copilot accepts GITHUB_TOKEN with the `copilot-requests: write` permission." if step.tool == "Copilot" else ""), personal[0])
     return extra
 
 
@@ -1851,7 +2602,6 @@ def check_step_settings(step: AiStep, has_secrets: bool):
 # ---------------------------------------------------------------- scan
 
 OTHER_AGENTS = {"Codex": [".codex"], "Gemini CLI": [".gemini", "GEMINI.md"], "Cursor": [".cursor", ".cursorrules"],
-                "GitHub Copilot": [".github/copilot-instructions.md", ".github/agents"],
                 "Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
 INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md"}
@@ -1862,6 +2612,8 @@ class Discovery:
     """Files worth analyzing. Folders are the places where each agent would start."""
     claude: set = field(default_factory=set)
     opencode: set = field(default_factory=set)
+    copilot: set = field(default_factory=set)
+    vscode: set = field(default_factory=set)
     sensitive: list = field(default_factory=list)
     instructions: list = field(default_factory=list)
     workflows: list = field(default_factory=list)
@@ -1875,14 +2627,30 @@ class Discovery:
             self.opencode.add(base)
         elif name == ".mcp.json":
             self.claude.add(base)
-        elif name == "mcp.json" and base.name in (".cursor", ".vscode"):
+        elif base.name == ".vscode" and name in ("settings.json", "mcp.json"):
+            self.vscode.add(base.parent)
+        elif name == "mcp.json" and base.name == ".cursor":
             self.other_mcp.append((path, rel))
         elif rel.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
             self.workflows.append((path, rel))
-        elif name in INSTRUCTION_FILES or (in_agent and name.endswith(".md")) or name.endswith(".mdc"):
+        elif name in INSTRUCTION_FILES or (in_agent and name.endswith(".md")) or name.endswith((".mdc", ".instructions.md")):
             self.instructions.append((path, rel))
+        self.add_copilot(path, rel)
         if is_sensitive(name):
             self.sensitive.append(rel)
+
+
+    def add_copilot(self, path: Path, rel: str):
+        """Files of Copilot CLI and its cloud agent, which live in `.github`."""
+        parts = rel.split("/")
+        if ".github" not in parts[:-1]:
+            return
+        depth = len(parts) - parts.index(".github") - 1
+        inner = parts[-depth:]
+        if inner[0] in CP_FOLDERS + CP_FILES or inner == ["workflows", "copilot-setup-steps.yml"]:
+            self.copilot.add(path.parents[depth])
+            if inner[0] in ("agents", "prompts", "skills") and path.suffix == ".md" and (path, rel) not in self.instructions:
+                self.instructions.append((path, rel))
 
 
 def discover(report: Report, exclude) -> Discovery:
@@ -1899,7 +2667,7 @@ def discover(report: Report, exclude) -> Discovery:
         if name in SKIP_DIRS or excluded(rel):
             return False
         if os.path.islink(base / name):
-            if name in (".claude", ".opencode"):
+            if name in (".claude", ".opencode") or base.name == ".github" and name in CP_FOLDERS:
                 report.incomplete.append(f"{rel}: is a symlink and was not followed")
             return False
         return True
@@ -1923,10 +2691,18 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
     user = (home or Path.home()) if include_user else None
     if user and (user / ".config/opencode").is_dir():
         found.opencode.add(root)
+    if user and (user / ".copilot").is_dir():
+        found.copilot.add(root)
+    if user and any((user / d).is_dir() for d in VS_USER):
+        found.vscode.add(root)
     for folder in sorted(found.claude):
         scan_folder(report, folder, found.sensitive, user)
     for folder in sorted(found.opencode):
         scan_opencode(report, folder, found.sensitive, user)
+    for folder in sorted(found.copilot):
+        scan_copilot(report, folder, found.sensitive, user)
+    for folder in sorted(found.vscode):
+        scan_vscode(report, folder, found.sensitive, user)
     for path, rel in found.other_mcp:
         data, text = load_json(report, path, root, rel, jsonc=True)
         if data:
@@ -2049,7 +2825,7 @@ def render(report: Report, fmt: str, color: bool = False) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="agent-scan", description="Detects an AI agent's permissions and the ways it could exfiltrate data.")
     ap.add_argument("path", nargs="?", default=".", help="folder to analyze (default: the current one)")
-    ap.add_argument("--include-user", action="store_true", help="include your personal configuration in ~/.claude")
+    ap.add_argument("--include-user", action="store_true", help="include your personal configuration of each agent")
     ap.add_argument("--format", choices=FORMATS, default="text")
     ap.add_argument("--output", action="append", default=[], metavar="FORMAT=FILE", help="also write a report; can be repeated")
     ap.add_argument("--fail-on", choices=["never"] + SEVERITIES[1:], default="never",
