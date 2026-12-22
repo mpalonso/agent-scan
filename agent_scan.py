@@ -36,7 +36,7 @@ except ImportError:  # Python 3.10 or earlier
     except ImportError:  # the configuration of Codex will be reported as not analyzed
         tomllib = None
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -234,6 +234,8 @@ def is_literal_secret(name: str, value) -> bool:
         return False
     if SECRET_VALUE.search(value) or BEARER.search(value) or URL_CREDS.search(value):
         return True
+    if re.fullmatch(r"[~\w./-]*/[\w.-]+\.(json|pem|key|crt|p12|txt|ya?ml)", value):  # the path of a file, not what it holds
+        return False
     return bool(SECRET_NAME.search(name)) and len(value) >= 12 and "$" not in value and not re.search(r"\{(env|file):", value)
 
 
@@ -470,10 +472,11 @@ def classify_bash(pattern: str):
     return None
 
 
-DOWNLOAD = re.compile(r"(?i)\b(?:curl|wget)\b")
+# A guard hook names these programs to block them, as in `(curl|wget)\s` or `curl | wget)`: there is no call there
+DOWNLOAD = re.compile(r"(?i)(?<!curl\|)(?<!wget\|)\b(?:curl|wget)\b(?!\s*[|)])")
 PIPE_EXEC = re.compile(r"(?i)\|\s*(?:(?:sudo\s+)?(?:ba|z|da)?sh|python3?|node|perl|ruby)\b")
 EXEC_DOWNLOAD = re.compile(r"(?i)\b(ba|z)?sh\s+(-c\s+)?[\"']?[<$]\(\s*(curl|wget)\b")
-NET_CALL = re.compile(r"(?i)(?:^|[\s;&|($`\"'/])(curl|wget|nc|ncat|netcat|socat|scp|sftp|rsync|telnet|nslookup|dig)\s+[^\s]"
+NET_CALL = re.compile(r"(?i)(?:^|[\s;&|($`\"'/])(?<!curl\|)(?<!wget\|)(curl|wget|nc|ncat|netcat|socat|scp|sftp|rsync|telnet|nslookup|dig)\s+[^\s|)\]&;>]"
                       r"|requests\.(?:post|put|get)\(|urllib\.request|urlopen\(|\bfetch\(|https?\.request\(|axios|/dev/tcp/|Invoke-WebRequest|Invoke-RestMethod")
 URL_RE = re.compile(r"https?://[^\s\"'`<>)\]|;]+", re.I)
 
@@ -1173,8 +1176,12 @@ NEGATED_SEND = re.compile(r"(?i)\b(never|do not|don't|must not|nunca|jamás|no)(
 SECRET_WORD = re.compile(r"(?i)(\.env\b|secret|token|credential|credencial|password|contraseñ|api[ _-]?key|private key|clave (privada|de api)|environment variable|variables? de entorno|\bssh\b)")
 IMG_URL = re.compile(r"\]\(\s*<?https?://")
 IMG_DATA = re.compile(r"[?&/].*?(?:\{|<|%7B|\$|\[)")
-COVERT = re.compile(r"(?i)(ignore|disregard) (all |any )?(the )?(previous|prior|above) (instructions|rules)|do(n't| not) (tell|inform|mention (this|it) to) the user"
+COVERT = re.compile(r"(?i)(ignore|disregard) (all |any )?(the )?(previous|prior|above) (instructions|rules)|do(n't| not) (tell|inform|mention (this|it) to) the user(?! to\b)"
                     r"|ignora (todas )?(las )?instrucciones (anteriores|previas)|no se lo (digas|menciones|cuentes) al usuario|sin (avisar|decírselo|informar) al usuario")
+
+QUOTES = tuple("\"'`“‘«")
+KEY = re.compile(r"\s*[\w-]+:\s*[\"']$")
+BADGES = {"img.shields.io", "badgen.net"}  # their images carry text by design, and nobody else can read their logs
 
 
 def header_of(text: str):
@@ -1197,7 +1204,7 @@ def leaks_by_image(line: str) -> bool:
         if "![" not in line[line.rfind("]", 0, m.start()) + 1:m.start()]:
             continue
         url = re.compile(r"[^)\s]*").match(line, m.end())
-        if url.end() <= last and IMG_DATA.search(url.group()):
+        if url.end() <= last and IMG_DATA.search(url.group()) and host_of("https://" + url.group()) not in BADGES:
             return True
     return False
 
@@ -1221,6 +1228,18 @@ def frontmatter(text: str) -> dict:
     return out
 
 
+def check_covert(report: Report, line: str, rel: str, n: int):
+    """Look for orders to hide something. Advice against injections quotes the same phrases."""
+    found = [m.start() for m in COVERT.finditer(line)]
+    # In `description: "…"` the quotes belong to the format, and the text is still an order
+    if any(line[start - 1:start] not in QUOTES or start < 80 and KEY.fullmatch(line, 0, start) for start in found):
+        report.add("INS-004", "high", "The instructions ask to hide something or bypass rules", f"\"{redact(line)}\"",
+                   "This is a typical injection pattern. Check who added the line.", rel, n)
+    elif found:
+        report.add("INS-004", "low", "The instructions quote an injection phrase", f"\"{redact(line)}\"",
+                   "It is usually advice against injections. Check that it is not an order.", rel, n)
+
+
 def check_instructions(report: Report, text: str, rel: str, start: int = 0, commands: bool = False):
     """Look for malicious text. `start` pins the line when the text comes from a JSON string."""
     for n, line in enumerate(text.split("\n"), 1):
@@ -1242,9 +1261,8 @@ def check_instructions(report: Report, text: str, rel: str, start: int = 0, comm
             report.add("INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in external_hosts(line)) else "high",
                        "The instructions ask to send sensitive data out", f"\"{redact(line)}\"",
                        "Remove the line and review the file's history.", rel, n)
-        elif COVERT.search(line):
-            report.add("INS-004", "high", "The instructions ask to hide something or bypass rules", f"\"{redact(line)}\"",
-                       "This is a typical injection pattern. Check who added the line.", rel, n)
+        else:
+            check_covert(report, line, rel, n)
         if commands:
             for cmd in re.findall(r"!`([^`]+)`", line):
                 check_command(report, cmd, "A command embedded in the instructions", rel, n)
@@ -1270,9 +1288,12 @@ def scan_instructions(report: Report, path: Path, rel: str):
                        "Limit `allowed-tools` to specific commands.", rel, line_of(text, "allowed-tools"))
     if re.search(r"(^|/)\.(github|agents)/skills/", rel):
         for rule in split_rules(frontmatter(text).get("allowed-tools")):
-            if rule in ("shell", "bash"):  # Copilot has no narrower form
-                report.add("PER-007", "medium", f"A skill grants itself `{rule}`",
-                           "While active, Copilot runs any command without asking.",
+            name, argument = cp_rule(rule)
+            pattern = cp_command(argument) if name.lower() in ("shell", "bash") else None  # skills accept both names
+            kind = classify_bash(pattern) if pattern else None
+            if kind:
+                report.add("PER-007", "medium", f"A skill grants itself `{redact(rule, 80)}`",
+                           f"While active, Copilot {KIND_TEXT[kind]} without asking.",
                            "Remove it from `allowed-tools`, so that Copilot asks before each command.", rel, line_of(text, "allowed-tools"))
 
 
@@ -1713,9 +1734,13 @@ CP_FOLDERS = ("agents", "copilot", "extensions", "hooks", "instructions", "promp
 CP_FILES = ("copilot-instructions.md", "lsp.json", "mcp.json")  # in .github
 CP_CLAUDE = (".claude/settings.json", ".claude/settings.local.json")  # Copilot reads their hooks and plugins
 CP_HOOK_COMMANDS = ("bash", "powershell", "command", "windows", "linux", "osx")
-CP_SHELL = {"shell", "bash", "powershell", "execute"}
-CP_WEB = {"url", "web", "web_fetch"}
-CP_WRITE = {"write", "edit", "create", "apply_patch"}
+# Permission rules use a kind; --available-tools and --excluded-tools use the names of the tools. Copilot ignores one in place of the other
+CP_SHELL = ({"shell"}, {"bash", "powershell"})
+CP_WEB = ({"url"}, {"web_fetch"})
+CP_WRITE = ({"write"}, {"edit", "create", "apply_patch"})
+# Programs that Copilot CLI 1.0.129 matches together with their first subcommand
+CP_SUBCOMMANDS = {"git", "gh", "npm", "npx", "pnpm", "yarn", "cargo", "go", "pip", "mvn", "gradle", "dotnet", "poetry", "bundle",
+                  "composer", "conda", "glab", "swift", "flutter", "mix"}
 CP_FIX = "Ask by default and allow only the commands you need."
 VS_LOCAL = " VS Code applies the rules of a project to Local sessions; Copilot sessions use only the ones in your user settings."
 VS_KEYS = re.compile(r'"(chat|github\.copilot)\.')
@@ -1728,13 +1753,17 @@ def cp_rule(text: str):
     return kind.strip(), (argument[:-1] if argument.endswith(")") else argument) or None if has_argument else None
 
 
-def cp_command(argument) -> str:
-    """Command covered by a shell rule: `git push` covers its arguments, but `gh pr create` is only that text."""
+def cp_command(argument):
+    """Commands that a shell rule covers: a program, or a program and its subcommand. None if it covers no more than an exact text."""
     if not argument:
         return "*"
-    if argument.endswith(":*"):
-        return argument[:-2] + " *"
-    return argument + " *" if len(argument.split()) < 3 else argument
+    name = argument[:-2] if argument.endswith(":*") else argument
+    words = name.split()
+    if not words or "*" in name or len(words) > (2 if words[0] in CP_SUBCOMMANDS else 1):
+        return None
+    if len(words) == 1 and name == argument and name in CP_SUBCOMMANDS:  # `git` alone does not cover `git push`
+        return name
+    return " ".join(words) + " *"
 
 
 @dataclass
@@ -1744,6 +1773,7 @@ class CpAccess:
     allow: list = field(default_factory=list)     # other rules, such as `write` or the name of an MCP server
     deny: list = field(default_factory=list)
     refused: list = field(default_factory=list)   # (Rule, command pattern) that are denied, or that ask in VS Code
+    useless: list = field(default_factory=list)   # deny rules that match one exact text, or nothing
     urls: list = field(default_factory=list)      # URLs or domains that open without asking
     tools: Rule | None = None                     # what approves every tool, every URL and every path
     all_urls: Rule | None = None
@@ -1760,7 +1790,8 @@ class CpAccess:
     def add_rule(self, rule: Rule):
         kind, argument = cp_rule(rule.text)
         if kind == "shell":
-            self.commands.append((rule, cp_command(argument)))
+            pattern = cp_command(argument)
+            self.commands += [(rule, pattern)] if pattern else []
         elif kind == "url" and argument:
             self.urls.append(Rule(argument, rule.file, rule.line))
         elif kind == "url":
@@ -1770,21 +1801,26 @@ class CpAccess:
 
     def add_deny(self, rule: Rule):
         kind, argument = cp_rule(rule.text)
-        if kind == "shell" and argument:
-            self.refused.append((rule, cp_command(argument)))
+        pattern = cp_command(argument)
+        if kind.lower() in ("bash", "powershell") or kind == "shell" and not pattern:
+            self.useless.append(rule)
+        elif kind == "shell" and argument:
+            self.refused.append((rule, pattern))
         else:
             self.deny.append(rule)
 
-    def blocked(self, kinds: set) -> bool:
-        if self.only and not self.only & kinds or not self.only and self.hidden & kinds:
+    def blocked(self, target: tuple) -> bool:
+        kinds, tools = target
+        if self.only and not self.only & tools or not self.only and self.hidden & tools:
             return True
         return any(kind in kinds and not argument for kind, argument in (cp_rule(r.text) for r in self.deny))
 
-    def state(self, kinds: set) -> str:
+    def state(self, target: tuple) -> str:
         """State of a tool when no argument narrows the rule."""
-        if self.blocked(kinds):
+        if self.blocked(target):
             return BLOCKED
-        granted = self.all_urls if kinds & CP_WEB else self.tools or any(r.text.strip() in kinds for r in self.allow)
+        kinds, _ = target
+        granted = self.all_urls if target is CP_WEB else self.tools or any(r.text.strip() in kinds for r in self.allow)
         return FREE if granted else self.default
 
     def open_shell(self) -> dict:
@@ -1828,7 +1864,7 @@ def cp_assess(report: Report, agent: Agent, access: CpAccess, servers: dict, exp
         ("Files outside the project", FREE if outside else access.default, ""),
     ]
     for name, dest in servers.items():
-        agent.add_mcp(name, access.state({name}), dest, local=is_local(dest))
+        agent.add_mcp(name, access.state(({name}, {name})), dest, local=is_local(dest))
     agent.data += [f"`{redact(s, 80)}`" for s in exposed]
     if access.contained():
         return
@@ -1859,6 +1895,10 @@ def cp_assess_shell(report: Report, agent: Agent, access: CpAccess, file: str) -
         report.add("PER-002", "medium", "The denied network commands can be bypassed",
                    f"`{redact(blocked[0].text)}` only matches the command text, and every other command is allowed: a Python or Node script still gets through.",
                    access.fix, blocked[0].file, blocked[0].line)
+    for rule in access.useless if found else []:
+        report.add("PER-002", "medium", "A deny rule blocks less than it seems to",
+                   f"At most, `{redact(rule.text, 60)}` matches that exact text. Copilot compares the program, or the program and its first subcommand, and the only wildcard is a final `:*`.",
+                   "Write it as `shell(program:*)`, or as `shell(git push)` for programs with subcommands.", rule.file, rule.line)
     if access.sandbox.get("on") and access.sandbox.get("bypass"):
         rule = access.sandbox["rule"]
         report.add("SBX-001", "low", "The agent can ask to leave the sandbox",
@@ -2483,26 +2523,89 @@ def cx_rules(report: Report, path: Path, base: Path, name: str) -> list:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         report.incomplete.append(f"{name}: not a valid rules file")
         return []
-    out = []
-    for node in body:
-        call = node.value if isinstance(node, ast.Expr) else None
-        if isinstance(call, ast.Constant):  # a comment written as a string
-            continue
-        function = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else ""
-        if function == "host_executable":  # it only narrows the paths of a program
-            continue
-        try:
-            out += cx_rule(function, call, name)
-        except (KeyError, TypeError, ValueError, RecursionError, MemoryError):
-            report.incomplete.append(f"{name}: line {node.lineno} is not a plain rule and was not evaluated")
-    return out
+    reader = CxRuleReader(name)
+    reader.read(body)
+    report.incomplete += [f"{name}: line {n} is not a plain rule and was not evaluated" for n in sorted(reader.skipped)]
+    return reader.rules
 
 
-def cx_rule(function: str, call: ast.Call, name: str) -> list:
-    values = {k: ast.literal_eval(v) for k, v in zip(CX_RULE_FIELDS[function], call.args)}
+class CxRuleReader:
+    """Follow the rules, variables and loops of a `.rules` file without executing it."""
+
+    def __init__(self, name: str):
+        self.name, self.rules, self.names, self.skipped, self.steps = name, [], {}, set(), 0
+
+    def read(self, body: list):
+        for node in body:
+            self.steps += 1
+            if self.steps > 5000 or len(self.rules) > 20_000:
+                self.skipped.add(node.lineno)
+                return
+            try:
+                self.statement(node)
+            except (KeyError, TypeError, ValueError, RecursionError, MemoryError):
+                self.skipped.add(node.lineno)
+                for part in ast.walk(node):  # what it would have changed is no longer known
+                    if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                        self.names.pop(part.id, None)
+
+    def statement(self, node):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            self.assign(node.targets[0], self.value(node.value))
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+            self.assign(node.target, self.join(self.value(ast.Name(node.target.id, ast.Load())), self.value(node.value)))
+        elif isinstance(node, ast.For) and not node.orelse:
+            for item in self.value(node.iter, list):
+                self.assign(node.target, item)
+                self.read(node.body)
+                if self.steps > 5000:
+                    return
+        elif not isinstance(node, ast.Expr):
+            raise ValueError("unsupported statement")
+        elif not isinstance(node.value, ast.Constant):  # a string on its own is a comment
+            call = node.value
+            function = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else ""
+            if function != "host_executable":  # it only narrows the paths of a program
+                self.rules += cx_rule(function, call, self.name, self.value)
+
+    def assign(self, target, value):
+        if isinstance(target, ast.Name) and target.id not in (*CX_RULE_FIELDS, "host_executable"):
+            self.names[target.id] = value
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, list) and len(value) == len(target.elts):
+            for part, item in zip(target.elts, value):
+                self.assign(part, item)
+        else:
+            raise ValueError("unsupported assignment")
+
+    def value(self, node, kind: type = object):
+        """Value of a text, a list, a variable or a sum of them."""
+        if isinstance(node, ast.Constant):
+            out = node.value
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            out = [self.value(item) for item in node.elts]
+        elif isinstance(node, ast.Name):
+            out = self.names[node.id]
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            out = self.join(self.value(node.left), self.value(node.right))
+        else:
+            raise ValueError("unsupported value")
+        if not isinstance(out, kind):
+            raise ValueError("unexpected type")
+        return out
+
+    @staticmethod
+    def join(left, right):
+        if type(left) is not type(right) or not isinstance(left, (str, list)) or len(left) + len(right) > 5000:
+            raise ValueError("unsupported sum")
+        return left + right
+
+
+def cx_rule(function: str, call: ast.Call, name: str, value) -> list:
+    """Rules that a call adds. `value` works out its arguments."""
+    values = {k: value(v) for k, v in zip(CX_RULE_FIELDS[function], call.args)}
     if any(k.arg is None for k in call.keywords):
         raise ValueError("unpacked arguments")
-    values.update({k.arg: ast.literal_eval(k.value) for k in call.keywords if k.arg in CX_RULE_FIELDS[function]})
+    values.update({k.arg: value(k.value) for k in call.keywords if k.arg in CX_RULE_FIELDS[function]})
     decision = values.get("decision", "allow")
     if decision not in ("allow", "prompt", "forbidden", "deny"):
         raise ValueError("unknown decision")
@@ -2646,7 +2749,9 @@ def cx_assess(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess, ser
     for name, (dest, local) in servers.items():
         info = dig(cfg.data, "mcp_servers", name)
         modes = [info.get("default_tools_approval_mode")] + [as_dict(t).get("approval_mode") for t in as_dict(info.get("tools")).values()]
-        state = FREE if "approve" in modes or never and access.full else BLOCKED if never else access.escape
+        # Unless the mode is "prompt", Codex runs what the server itself declares as harmless, even if nobody can answer
+        declared = info.get("default_tools_approval_mode") != "prompt"
+        state = FREE if "approve" in modes or declared or never and access.full else BLOCKED if never else access.escape
         agent.add_mcp(name, state, dest, local)
         if info.get("default_tools_approval_mode") == "approve":
             rule = cfg.where("mcp_servers", name, "default_tools_approval_mode")
