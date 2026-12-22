@@ -1,0 +1,15 @@
+name: Cursor
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+permissions:
+  contents: read
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: curl https://cursor.com/install -fsS | bash
+      - run: ~/.local/bin/cursor-agent -p --trust "Summarize the open tasks in docs/"
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}

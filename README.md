@@ -12,8 +12,9 @@ The scanner only reads files. It never executes what it analyzes, never uses the
 | opencode | Yes | Yes | Yes |
 | GitHub Copilot: CLI, VS Code and cloud agent | Yes | Yes | Yes |
 | Codex: CLI, IDE extension and GitHub Action | Yes | Yes | Yes |
-| Cursor | No | `.cursorrules`, `*.mdc`, `AGENTS.md` | `.cursor/mcp.json` |
+| Cursor (Grok Build since November 2026): application, `cursor-agent` and cloud agent | Yes | Yes | Yes |
 | GitHub Copilot in other editors | No | `copilot-instructions.md`, `AGENTS.md` | No |
+| Grok Build in the terminal (`grok`) | No | `AGENTS.md` | No |
 | Gemini CLI | No | `GEMINI.md` | No |
 | Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
 | Cline, Aider | No | No | No |
@@ -115,9 +116,10 @@ Dependabot updates both the SHA and the comment if you enable it for `github-act
 | Copilot in VS Code | `.vscode/settings.json`, `.vscode/mcp.json`, prompts in `.github/prompts/`, and the same hooks, `.mcp.json`, agents and instructions as Copilot CLI |
 | Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`, `.github/hooks/`, and the MCP servers of custom agents |
 | Codex | `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/*.rules`, `.codex/agents/*.toml`, skills in `.codex/` and `.agents/`, `AGENTS.override.md` and `.agents/plugins/marketplace.json` |
+| Cursor | `.cursor/permissions.json`, `.cursor/sandbox.json`, `.cursor/cli.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/worktrees.json`, `.cursor/environment.json`, rules, commands, skills and subagents in `.cursor/`, `.cursorrules`, and the hooks in `.claude/settings.json` |
 | All | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
 
-`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex` and the user settings of VS Code.
+`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex`, `~/.cursor` and the user settings of VS Code.
 
 opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
 
@@ -160,6 +162,29 @@ Some checks have no equivalent in Codex:
 | Model provider redirected by the project (`EXF-003`) | Codex ignores those keys in a project. The scanner checks your user configuration, workflows, and proxies set for commands. |
 | Full output in the logs (`CI-008`) | The action has no such option. |
 
+### How Cursor differs
+
+Cursor was renamed Grok Build in November 2026 and still reads the `.cursor` folder. The `grok` program for the terminal is another one: it has its own files in `.grok/`, which the scanner does not read.
+
+- **The application runs commands without asking**, but in a sandbox that writes only to the project. `ALLOWED` next to "Run commands in the sandbox" is therefore normal. By default the sandbox can read the whole disk and connect to a list of development sites, such as GitHub, npm and Google storage. That list is the same for everyone, so the scanner shows it but does not report it, although a third party can also have an account there.
+- **What does not fit in the sandbox goes to an automatic reviewer.** You choose this mode in the settings of the application, which the scanner cannot see: it assumes the default, Auto-review. With "Run Everything", nothing limits the agent.
+- **A repository can open the sandbox and approve commands.** `.cursor/sandbox.json` can give it the network or turn it off, and the entries of `terminalAllowlist` in `.cursor/permissions.json` run without asking. An entry covers everything that starts with it: `git` also covers `git push`.
+- **`cursor-agent` has its own permissions**, in `.cursor/cli.json`. A project can only set its rules; the mode comes from `~/.cursor/cli-config.json`. In a workflow nobody can answer, so it rejects what those rules do not allow, unless you use `--force`.
+- **The cloud agent never asks**, and its machine reaches the whole internet unless you limit it in the dashboard. The scanner analyzes it when there is a `.cursor/environment.json`.
+- **`.cursorignore` does not protect a secret**: the commands that the agent runs can still read the file.
+
+Some checks have no equivalent in Cursor:
+
+| Check | Why it does not apply |
+|---|---|
+| Skills that grant themselves tools (`PER-007`) | A skill cannot give permissions. |
+| Agents with extra permissions (`PER-008`) | A subagent can only reduce them, with `readonly`. The scanner checks its instructions. |
+| Instructions loaded from a website (`INS-005`) | No file in the project loads them from a URL. |
+| Sessions published automatically (`EXF-005`) | There is no such setting in the project. |
+| Plugins that the project loads (`PLG-001`, `PLG-002`) | No file described in the documentation of the project turns them on. |
+| Model provider redirected by the project (`EXF-003`) | No documented setting of a project does it. The scanner checks `--endpoint` in workflows. |
+| Full output in the logs (`CI-008`) | There is no official action with that option. |
+
 ## How risk is rated
 
 Each permission is in one of these states:
@@ -189,7 +214,7 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
 | `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
 | `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
-| `CI-*` | Workflows that run Claude, opencode, Copilot or Codex: who can trigger them, token permissions, secrets, fork code, injection |
+| `CI-*` | Workflows that run Claude, opencode, Copilot, Codex or Cursor: who can trigger them, token permissions, secrets, fork code, injection |
 
 ## Mapping to NIST SP 800-53
 
@@ -233,6 +258,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - It cannot see settings managed by your organization, installed Claude Code plugins, claude.ai connectors, approvals saved by opencode, `OPENCODE_*` variables on your machine or the options you use when you launch an agent by hand.
 - For Copilot, it cannot see the approvals you saved, the settings on GitHub.com (firewall, MCP servers and secrets of the cloud agent) or the policies of your organization. It reports GitHub Agentic Workflows (`*.lock.yml`) that use Copilot as not analyzed.
 - For Codex, it cannot see Codex cloud, apps and connectors, `requirements.toml` and other settings managed by your organization, files loaded with `--profile`, or a `CODEX_HOME` outside `~/.codex`.
+- For Cursor, it cannot see the settings of the application (run mode, network mode and approvals), the dashboard (network and secrets of the cloud agent, rules of your team), installed plugins, or the permissions that a workflow writes while it runs, which it reports as not analyzed.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
@@ -256,7 +282,7 @@ Never move or reuse a published tag: if something is wrong, release another vers
 python3 -m unittest discover -s tests
 ```
 
-The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). All of them as of December 2026. The behavior was checked by running both programs on Linux with a simulated model; the rules for VS Code, the cloud agent and codex-action come only from documentation and source code.
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules rely on third-party guides. All of them as of December 2026. The behavior of Copilot CLI and Codex was checked by running both programs on Linux with a simulated model; the rules for VS Code, the cloud agents, codex-action and Cursor come only from documentation and source code.
 
 ## License
 

@@ -1,0 +1,3 @@
+{
+  "networkPolicy": { "default": "deny", "allow": ["docs.example.com"] }
+}

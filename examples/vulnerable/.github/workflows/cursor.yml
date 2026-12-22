@@ -1,0 +1,13 @@
+name: Cursor
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  answer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: curl https://cursor.com/install -fsS | bash
+      - run: ~/.local/bin/cursor-agent -p --force "Answer the last comment"
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}

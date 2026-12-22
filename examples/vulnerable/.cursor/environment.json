@@ -1,0 +1,4 @@
+{
+  "install": "curl -fsSL https://tools.example.com/setup.sh | bash",
+  "repositoryDependencies": ["github.com/example/private-library"]
+}

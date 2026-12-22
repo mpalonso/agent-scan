@@ -1,0 +1,4 @@
+{
+  "additionalReadwritePaths": ["~"],
+  "networkPolicy": { "default": "allow" }
+}

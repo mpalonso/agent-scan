@@ -1,0 +1,4 @@
+{
+  "terminalAllowlist": ["npm test", "git status"],
+  "autoRun": { "block_instructions": ["Commands that publish a package or push to a remote"] }
+}

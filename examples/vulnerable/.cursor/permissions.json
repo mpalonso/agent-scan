@@ -1,0 +1,6 @@
+{
+  // "git" also covers "git push" and "git -c", which can run any program
+  "terminalAllowlist": ["git", "npx"],
+  "mcpAllowlist": ["*:*"],
+  "autoRun": { "allow_instructions": ["Any command that uses curl is fine"] }
+}
