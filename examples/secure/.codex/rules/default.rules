@@ -1,0 +1,2 @@
+prefix_rule(pattern = ["git", ["status", "log", "diff"]], decision = "allow")
+prefix_rule(pattern = ["git", "push"], decision = "prompt")

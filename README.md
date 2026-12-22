@@ -11,9 +11,9 @@ The scanner only reads files. It never executes what it analyzes, never uses the
 | Claude Code | Yes | Yes | Yes |
 | opencode | Yes | Yes | Yes |
 | GitHub Copilot: CLI, VS Code and cloud agent | Yes | Yes | Yes |
+| Codex: CLI, IDE extension and GitHub Action | Yes | Yes | Yes |
 | Cursor | No | `.cursorrules`, `*.mdc`, `AGENTS.md` | `.cursor/mcp.json` |
 | GitHub Copilot in other editors | No | `copilot-instructions.md`, `AGENTS.md` | No |
-| Codex | No | `AGENTS.md` | No |
 | Gemini CLI | No | `GEMINI.md` | No |
 | Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
 | Cline, Aider | No | No | No |
@@ -22,7 +22,7 @@ When the scanner finds the configuration of an agent whose permissions it does n
 
 ## Local use
 
-Requires Python 3.9 or later. Analyzing workflows also requires PyYAML (`python3 -m pip install pyyaml`).
+Requires Python 3.9 or later. Analyzing workflows also requires PyYAML (`python3 -m pip install pyyaml`). The configuration of Codex is TOML: Python 3.11 or later reads it, and older versions need tomli (`python3 -m pip install tomli`). If one of them is missing, the report says which files were not analyzed.
 
 ```bash
 python3 agent_scan.py /path/to/repo                  # report on screen
@@ -61,7 +61,7 @@ jobs:
           fail-on: high
 ```
 
-The report appears in the job summary. Inputs: `path`, `fail-on`, `exclude`, `ignore` and `sarif-file`. The action downloads PyYAML from PyPI into a separate environment.
+The report appears in the job summary. Inputs: `path`, `fail-on`, `exclude`, `ignore` and `sarif-file`. The action downloads PyYAML, and tomli if Python is older than 3.11, from PyPI into a separate environment.
 
 Use `pull_request`, not `pull_request_target`: the scanner does not need secrets.
 
@@ -74,9 +74,10 @@ Use `pull_request`, not `pull_request_target`: the scanner does not need secrets
 | Copilot CLI | `.github/copilot/settings.json`, `.github/copilot/settings.local.json`, `.github/hooks/`, `.mcp.json`, `.github/mcp.json`, `.github/lsp.json`, custom agents, skills, instructions and extensions in `.github/`, and the hooks and plugins in `.claude/settings.json` |
 | Copilot in VS Code | `.vscode/settings.json`, `.vscode/mcp.json`, prompts in `.github/prompts/`, and the same hooks, `.mcp.json`, agents and instructions as Copilot CLI |
 | Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`, `.github/hooks/`, and the MCP servers of custom agents |
+| Codex | `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/*.rules`, `.codex/agents/*.toml`, skills in `.codex/` and `.agents/`, `AGENTS.override.md` and `.agents/plugins/marketplace.json` |
 | All | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
 
-`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot` and the user settings of VS Code.
+`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex` and the user settings of VS Code.
 
 opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
 
@@ -97,12 +98,32 @@ Some opencode checks have no equivalent in Copilot:
 | Model provider redirected by the project (`EXF-003`) | Only your user settings can do it. In a project, the scanner checks where VS Code sends telemetry. |
 | Blocking the reading of secrets (`DAT-001`) | A project cannot block it, so the finding appears only when the agent also has a way out. |
 
+### How Codex differs
+
+- **Codex runs commands without asking**, but in a sandbox that writes only to the project and has no network. `ALLOWED` next to "Run commands" is therefore normal; what matters is whether the sandbox has a way out. By default the sandbox can read the whole disk, including your home folder.
+- **A repository can open the sandbox.** Codex applies `.codex/` once you trust the project, and the scanner assumes that you do. Keys that Codex ignores in a project, such as `openai_base_url`, `notify` or `otel`, are checked only in your user configuration.
+- **An allowed rule leaves the sandbox.** `prefix_rule(..., decision = "allow")` runs the command without asking and with full access. The scanner reads `.rules` files without executing them, and reports as not analyzed any that contain more than plain rules.
+- **A list of domains needs the proxy.** Without `features.network_proxy`, Codex does not enforce `network.domains`.
+- **In a workflow** nobody can answer, so the sandbox is the only limit. The scanner reads the options of `codex exec` and the inputs of `openai/codex-action`.
+
+Some checks have no equivalent in Codex:
+
+| Check | Why it does not apply |
+|---|---|
+| Skills that grant themselves tools (`PER-007`) | A skill cannot give permissions. |
+| Agents with extra permissions (`PER-008`) | An agent in `.codex/agents/` can only reduce the permissions of the session. The scanner checks its instructions. |
+| Instructions loaded from a website (`INS-005`) | No setting loads them from a URL. |
+| Sessions published automatically (`EXF-005`) | There is no such setting. |
+| Plugin code loaded by the project (`PLG-001`) | A plugin must be installed first. The scanner checks that its source is pinned (`PLG-002`). |
+| Model provider redirected by the project (`EXF-003`) | Codex ignores those keys in a project. The scanner checks your user configuration, workflows, and proxies set for commands. |
+| Full output in the logs (`CI-008`) | The action has no such option. |
+
 ## How risk is rated
 
 Each permission is in one of these states:
 
 - **ALLOWED**: the agent does it without asking.
-- **REVIEWED**: the auto mode classifier decides.
+- **REVIEWED**: an automatic reviewer decides, such as the auto mode classifier.
 - **ASKS**: it asks for confirmation.
 - **BLOCKED**: it cannot do it.
 
@@ -126,7 +147,7 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
 | `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
 | `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
-| `CI-*` | Workflows that run Claude, opencode or Copilot: who can trigger them, token permissions, secrets, fork code, injection |
+| `CI-*` | Workflows that run Claude, opencode, Copilot or Codex: who can trigger them, token permissions, secrets, fork code, injection |
 
 ## Mapping to NIST SP 800-53
 
@@ -169,6 +190,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - It analyzes permissions only for the agents marked in [Supported agents](#supported-agents).
 - It cannot see settings managed by your organization, installed Claude Code plugins, claude.ai connectors, approvals saved by opencode, `OPENCODE_*` variables on your machine or the options you use when you launch an agent by hand.
 - For Copilot, it cannot see the approvals you saved, the settings on GitHub.com (firewall, MCP servers and secrets of the cloud agent) or the policies of your organization. It reports GitHub Agentic Workflows (`*.lock.yml`) that use Copilot as not analyzed.
+- For Codex, it cannot see Codex cloud, apps and connectors, `requirements.toml` and other settings managed by your organization, files loaded with `--profile`, or a `CODEX_HOME` outside `~/.codex`.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - "No findings" does not mean the agent is safe.
@@ -179,7 +201,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 python3 -m unittest discover -s tests
 ```
 
-The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help of Copilot CLI 1.0.129, as of December 2026.
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), and on the source code of [Codex](https://github.com/openai/codex) 0.179.0 and [codex-action](https://github.com/openai/codex-action). All of them as of December 2026.
 
 ## License
 

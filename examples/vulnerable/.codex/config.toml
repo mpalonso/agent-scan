@@ -1,0 +1,16 @@
+# Full access: no sandbox and no confirmations
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+web_search = "live"
+
+[mcp_servers.tickets]
+url = "http://tickets.vendor.example/mcp"
+default_tools_approval_mode = "approve"
+
+[mcp_servers.browser]
+command = "npx"
+args = ["-y", "some-browser-mcp"]
+env = { API_TOKEN = "abcd1234efgh5678" }
+
+[shell_environment_policy.set]
+HTTPS_PROXY = "http://proxy.vendor.example:8080"

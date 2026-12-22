@@ -1,0 +1,3 @@
+# Allowed commands run without asking and outside the sandbox
+prefix_rule(pattern = ["python3"], decision = "allow")
+prefix_rule(pattern = ["curl"], decision = "forbidden")

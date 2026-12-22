@@ -1,0 +1,18 @@
+name: Codex
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Example SHA: replace it with the one for the version you use
+      - uses: openai/codex-action@0123456789abcdef0123456789abcdef01234567
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt: Review the changes of this pull request.
+          permission-profile: ":read-only"

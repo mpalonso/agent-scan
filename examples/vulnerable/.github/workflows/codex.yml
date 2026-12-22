@@ -1,0 +1,21 @@
+name: Codex
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  codex:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: openai/codex-action@v1
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt: "Answer this comment: ${{ github.event.comment.body }}"
+          sandbox: danger-full-access
+          safety-strategy: unsafe
+          allow-users: "*"

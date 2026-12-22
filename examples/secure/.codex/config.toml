@@ -1,0 +1,13 @@
+# Commands run in a sandbox without network, and the files with secrets cannot be read
+approval_policy = "on-request"
+default_permissions = "project"
+web_search = "cached"
+
+[permissions.project.filesystem]
+":minimal" = "read"
+glob_scan_max_depth = 8
+
+[permissions.project.filesystem.":workspace_roots"]
+"." = "write"
+"**/.env" = "deny"
+"**/*.pem" = "deny"

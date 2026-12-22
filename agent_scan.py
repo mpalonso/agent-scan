@@ -2,14 +2,16 @@
 """agent-scan: what an AI agent can do in this repository and how it could
 leak data to third parties.
 
-Analyzes the configuration of Claude Code, opencode and GitHub Copilot, MCP servers,
+Analyzes the configuration of Claude Code, opencode, GitHub Copilot and Codex, MCP servers,
 instruction files and the GitHub workflows that run those agents. It only reads files: it never
 executes what it analyzes, never uses the network and never prints secrets.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
+import itertools
 import json
 import os
 import re
@@ -23,8 +25,15 @@ try:
     import yaml
 except ImportError:  # workflows will be reported as not analyzed
     yaml = None
+try:
+    import tomllib
+except ImportError:  # Python 3.10 or earlier
+    try:
+        import tomli as tomllib
+    except ImportError:  # the configuration of Codex will be reported as not analyzed
+        tomllib = None
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
@@ -612,8 +621,8 @@ def launched_package(words: list):
     return None
 
 
-def scan_mcp(report: Report, servers: dict, file: str, text: str) -> list:
-    """Check the MCP servers and return [(name, destination)]."""
+def scan_mcp(report: Report, servers: dict, file: str, text: str, line: int = 0) -> list:
+    """Check the MCP servers and return [(name, destination)]. `line` is needed only if the file is not JSON."""
     out = []
     for name, cfg in as_dict(servers).items():
         cfg = as_dict(cfg)
@@ -622,12 +631,12 @@ def scan_mcp(report: Report, servers: dict, file: str, text: str) -> list:
         url = str(cfg.get("url") or cfg.get("serverUrl") or "")
         command = [str(c) for c in as_list(cfg.get("command") or None)]
         args = command[1:] + [str(a) for a in as_list(cfg.get("args"))]
-        line = line_of(text, f'"{name}"', name)
+        here = line or line_of(text, f'"{name}"', name)
         label = f"MCP server \"{redact(name, 60)}\""
         if url:
-            out.append((name, check_remote_server(report, url, label, file, line)))
+            out.append((name, check_remote_server(report, url, label, file, here)))
         elif command and command[0]:
-            out.append((name, check_local_server(report, command[0], args, label, file, line)))
+            out.append((name, check_local_server(report, command[0], args, label, file, here)))
         for part in ("env", "headers"):
             for k, v in as_dict(cfg.get(part)).items():
                 if is_literal_secret(str(k), v):
@@ -637,9 +646,9 @@ def scan_mcp(report: Report, servers: dict, file: str, text: str) -> list:
         if any(is_literal_secret("", a) for a in args + [url]):
             report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
                        f"The arguments or URL of server \"{redact(name, 60)}\" include a credential.",
-                       "Rotate the credential and pass it through an environment variable.", file, line)
+                       "Rotate the credential and pass it through an environment variable.", file, here)
         if cfg.get("headersHelper"):
-            check_command(report, str(cfg["headersHelper"]), f"The headersHelper of \"{redact(name, 60)}\"", file, line)
+            check_command(report, str(cfg["headersHelper"]), f"The headersHelper of \"{redact(name, 60)}\"", file, here)
     return out
 
 
@@ -1740,7 +1749,7 @@ def cp_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: i
 
 @dataclass
 class CpPlace:
-    """A folder that Copilot reads: the repository, or your home folder."""
+    """A folder that Copilot or Codex reads: in the repository, or in your home folder."""
     folder: Path
     base: Path    # nothing outside this folder is read
     shown: str    # prefix for the names in the report
@@ -2151,12 +2160,638 @@ def scan_vscode(report: Report, folder: Path, sensitive: list, user: Path | None
     cp_finish(report, agent, exposed, decisive)
 
 
+# ---------------------------------------------------------------- Codex
+
+# Codex runs commands without asking, but inside a sandbox that has no network and writes only to the project.
+# It loads `.codex` once you trust the project, so a trusted repository can open that sandbox.
+CX_FILE = ".codex/config.toml"
+CX_MARKET = ".agents/plugins/marketplace.json"
+CX_FULL = "danger-full-access"
+CX_MODES = ("read-only", "workspace-write", CX_FULL)
+CX_USER_ONLY = {"openai_base_url", "chatgpt_base_url", "apps_mcp_product_sku", "responses_api_metadata", "model_provider", "model_providers",
+                "notify", "profile", "profiles", "otel", "experimental_realtime_ws_base_url", "experimental_realtime_webrtc_call_base_url"}
+CX_TEXT = ("instructions", "developer_instructions", "compact_prompt")
+CX_TEXT_FILES = ("model_instructions_file", "experimental_compact_prompt_file")
+CX_WORKSPACE = (":workspace_roots", ":project_roots")
+CX_RULE_FIELDS = {"prefix_rule": ("pattern", "decision"), "network_rule": ("host", "protocol", "decision")}
+CX_FIX = 'Use `sandbox_mode = "workspace-write"` without network access. Keep full access for an isolated container.'
+NO_TOML = "Python 3.11 or later, or the tomli package, is required to read TOML (python3 -m pip install tomli)"
+
+
+def load_toml(report: Report, path: Path, base: Path, name: str):
+    """Return (data, text), or (None, None) if missing or unreadable."""
+    if not os.path.lexists(path):
+        return None, None
+    text = read_text(path, base)
+    if text is None:
+        report.incomplete.append(f"{name}: {UNREADABLE}")
+    elif tomllib is None:
+        report.incomplete.append(f"{name}: {NO_TOML}")
+    else:
+        try:
+            return tomllib.loads(text), text
+        except (ValueError, RecursionError):
+            report.incomplete.append(f"{name}: not valid TOML")
+    return None, None
+
+
+def toml_line(text: str, *path) -> int:
+    """Line of a TOML table or key, written as `[a.b]` or as `key =` below its table."""
+    def header(keys):
+        names = r"\s*\.\s*".join(rf"[\"']?{re.escape(str(k))}[\"']?" for k in keys)
+        return re.search(rf"^[ \t]*\[\[?\s*{names}\s*\]", text, re.M)
+
+    found = header(path)
+    if not found:
+        table = header(path[:-1]) if path[1:] else None
+        found = re.compile(rf"^(?:[^#\n]*[.,{{ \t])?[\"']?{re.escape(str(path[-1]))}[\"']?[ \t]*[=.]", re.M).search(text, table.end() if table else 0) or table
+    return text.count("\n", 0, found.start()) + 1 if found else line_of(text, path[-1])
+
+
+def dig(data, *path):
+    for key in path:
+        data = as_dict(data).get(key) if isinstance(key, str) else None
+    return data
+
+
+def merge_tables(base: dict, over: dict) -> dict:
+    """Tables add up, and for the rest the last layer wins."""
+    out = dict(base)
+    for key, value in over.items():
+        out[key] = merge_tables(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+@dataclass
+class CxLayer:
+    """One source of configuration: a config.toml, or an option in a workflow."""
+    data: dict
+    file: str
+    text: str
+    line: int = 0  # fixed line, when the text is not TOML
+
+
+@dataclass
+class CxRule:
+    """A rule of a `.rules` file: a command prefix, or a host."""
+    where: Rule
+    words: tuple
+    decision: str
+    host: str = ""
+
+
+@dataclass
+class CxConfig:
+    """Codex configuration merged from lowest to highest priority."""
+    file: str = CX_FILE
+    default: str = "workspace-write"                # sandbox when no layer chooses one
+    ci: bool = False                                # nobody can answer
+    broken: bool = False                            # some file could not be read
+    data: dict = field(default_factory=dict)
+    layers: list = field(default_factory=list)
+    rules: list = field(default_factory=list)
+    selector: str = ""                              # "sandbox_mode" or "default_permissions": the last layer decides
+
+    def add(self, layer: CxLayer):
+        self.layers.append(layer)
+        self.data = merge_tables(self.data, layer.data)
+        for key in ("sandbox_mode", "default_permissions"):  # if a layer sets both, the profile wins
+            if layer.data.get(key):
+                self.selector = key
+
+    def where(self, *path, text: str = "") -> Rule:
+        """Where a setting gets its value."""
+        for layer in reversed(self.layers):
+            if dig(layer.data, *path) is not None:
+                return Rule(text or str(path[-1]), layer.file, layer.line or toml_line(layer.text, *path))
+        return Rule(text, self.file)
+
+    def feature(self, name: str) -> bool:
+        value = dig(self.data, "features", name)
+        return value is True or as_dict(value).get("enabled") is True
+
+
+@dataclass
+class CxAccess:
+    """What Codex can do without asking."""
+    full: Rule | None = None                        # what turns the sandbox off
+    known: bool = True                              # False if the permission profile is not defined in what was read
+    network: Rule | None = None                     # what gives the sandbox a connection
+    hosts: list | None = None                       # domains it is limited to, or None if it can reach any
+    ignored_hosts: Rule | None = None               # a domain list that nothing enforces
+    escape: str = ASKS                              # leaving the sandbox
+    root: str = ""                                  # access to the whole disk: read, write, deny or nothing
+    home: str = ""                                  # the same for the home folder, if it has a rule of its own
+    paths: list = field(default_factory=list)       # (pattern inside the project, access)
+    rules: list = field(default_factory=list)       # allow rules that no stricter rule covers
+
+    def writes(self) -> bool:
+        return bool(self.full) or self.root == "write" or any(access == "write" for _, access in self.paths)
+
+    def outside(self) -> bool:
+        """Can it read your home folder?"""
+        return bool(self.full) or (self.home or self.root) in ("read", "write")
+
+    def reads(self, rel: str) -> bool:
+        if self.full:
+            return True
+        best, allowed = -1, self.root in ("read", "write")
+        for pattern, access in self.paths:
+            wild = any(c in pattern for c in "*?")
+            hit = pattern == "." or re.fullmatch(glob_re(pattern) + "(?:/.*)?", rel)
+            if hit and wild and access == "deny":
+                return False
+            size = 0 if pattern == "." else len(pattern)
+            if hit and (size > best or size == best and access == "deny"):
+                best, allowed = size, access != "deny"
+        return allowed
+
+    def open_shell(self) -> dict:
+        """Kinds of dangerous command that run outside the sandbox without asking, with the rule that allows each."""
+        found = {}
+        for rule in self.rules:
+            kind = classify_bash(" ".join(rule.words) + " *") if not any("*" in w for w in rule.words) else None
+            if kind:
+                found.setdefault(kind, rule.where)
+        return found
+
+
+def cx_rules(report: Report, path: Path, base: Path, name: str) -> list:
+    """Read a `.rules` file. It is Starlark, which Python can parse: the file is never executed."""
+    text = read_text(path, base)
+    if text is None:
+        report.incomplete.append(f"{name}: {UNREADABLE}")
+        return []
+    try:
+        body = ast.parse(text).body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        report.incomplete.append(f"{name}: not a valid rules file")
+        return []
+    out = []
+    for node in body:
+        call = node.value if isinstance(node, ast.Expr) else None
+        if isinstance(call, ast.Constant):  # a comment written as a string
+            continue
+        function = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else ""
+        if function == "host_executable":  # it only narrows the paths of a program
+            continue
+        try:
+            out += cx_rule(function, call, name)
+        except (KeyError, TypeError, ValueError, RecursionError, MemoryError):
+            report.incomplete.append(f"{name}: line {node.lineno} is not a plain rule and was not evaluated")
+    return out
+
+
+def cx_rule(function: str, call: ast.Call, name: str) -> list:
+    values = {k: ast.literal_eval(v) for k, v in zip(CX_RULE_FIELDS[function], call.args)}
+    if any(k.arg is None for k in call.keywords):
+        raise ValueError("unpacked arguments")
+    values.update({k.arg: ast.literal_eval(k.value) for k in call.keywords if k.arg in CX_RULE_FIELDS[function]})
+    decision = values.get("decision", "allow")
+    if decision not in ("allow", "prompt", "forbidden", "deny"):
+        raise ValueError("unknown decision")
+    if function == "network_rule":
+        return [CxRule(Rule(str(values["host"]), name, call.lineno), (), decision, str(values["host"]))]
+    # Each word can be a list of alternatives
+    options = [[word] if isinstance(word, str) else list(word) for word in values["pattern"]]
+    count = 1
+    for words in options:
+        count *= len(words)
+    if not options or not 0 < count <= 1000 or not all(isinstance(w, str) for words in options for w in words):
+        raise ValueError("unsupported pattern")
+    return [CxRule(Rule(" ".join(words), name, call.lineno), words, decision) for words in itertools.product(*options)]
+
+
+def cx_load(report: Report, folder: Path, user: Path | None) -> CxConfig:
+    """Merge the configuration that Codex applies in `folder`, if you trust the project."""
+    root, cfg = report.root, CxConfig()
+    chain = [p for p in reversed([folder, *folder.parents]) if p == root or root in p.parents]
+    places = [(user / ".codex", user, "~/.codex/")] if user else []
+    places += [(p / ".codex", root, folder_prefix(report, p) + ".codex/") for p in chain]
+    cfg.file = places[-1][2] + "config.toml"
+    for path, base, shown in places:
+        cx_add_folder(report, cfg, path, base, shown, own=base is user)
+    return cfg
+
+
+def cx_add_folder(report: Report, cfg: CxConfig, path: Path, base: Path, shown: str, own: bool):
+    """Add one `.codex` folder. `own` says that it holds your personal settings."""
+    before = len(report.incomplete)
+    if path.is_symlink():
+        if base != report.root:  # inside the repository, the search already says so
+            report.incomplete.append(f"{shown.rstrip('/')}: is a symlink and was not followed")
+        cfg.broken = True
+        return
+    data, text = load_toml(report, path / "config.toml", base, shown + "config.toml")
+    if data is not None:
+        cfg.add(CxLayer({k: v for k, v in data.items() if own or k not in CX_USER_ONLY}, shown + "config.toml", text))
+    for file in sorted((path / "rules").glob("*.rules")):
+        cfg.rules += cx_rules(report, file, base, f"{shown}rules/{file.name}")
+    cfg.broken = cfg.broken or len(report.incomplete) > before
+
+
+def cx_profile(profiles: dict, name: str):
+    """Resolve a permission profile and its parents. Return (settings, built-in profile it starts from), or None."""
+    out, seen = {}, set()
+    while not name.startswith(":"):
+        if name in seen or not isinstance(profiles.get(name), dict):
+            return None
+        seen.add(name)
+        out = merge_tables(profiles[name], out)
+        name = str(profiles[name].get("extends") or "")
+        if not name:
+            return out, ""
+    return (out, name) if name in (":read-only", ":workspace", ":" + CX_FULL) else None
+
+
+def cx_access(cfg: CxConfig) -> CxAccess:
+    """Work out the sandbox and who approves leaving it."""
+    data, access = cfg.data, CxAccess()
+    policy = data.get("approval_policy")
+    granular = as_dict(as_dict(policy).get("granular"))
+    if policy == "never" or granular and granular.get("sandbox_approval") is not True:
+        access.escape = BLOCKED
+    elif data.get("approvals_reviewer") in ("auto_review", "guardian_subagent"):
+        access.escape = REVIEWED
+    elif cfg.ci:
+        access.escape = BLOCKED
+    profile, base = {}, ":" + cfg.default.replace("workspace-write", "workspace")
+    if cfg.selector == "default_permissions":
+        resolved = cx_profile(as_dict(data.get("permissions")), str(data["default_permissions"]))
+        access.known = resolved is not None
+        profile, base = resolved or ({}, "")
+    elif cfg.selector:
+        mode = data["sandbox_mode"]
+        access.known = mode in CX_MODES
+        base = ":" + str(mode).replace("workspace-write", "workspace")
+    if base == ":" + CX_FULL:
+        access.full = cfg.where(cfg.selector or "sandbox_mode")
+        return access
+    if base in (":read-only", ":workspace"):
+        access.root = "read"
+    if base == ":workspace":
+        access.paths.append((".", "write"))
+        if cfg.selector != "default_permissions" and dig(data, "sandbox_workspace_write", "network_access") is True:  # a profile ignores it
+            access.network = cfg.where("sandbox_workspace_write", "network_access")
+    cx_files(access, as_dict(profile.get("filesystem")))
+    cx_network(cfg, access, as_dict(profile.get("network")))
+    strict = [r.words for r in cfg.rules if r.words and r.decision != "allow"]
+    access.rules = [r for r in cfg.rules if r.words and r.decision == "allow" and not any(r.words[:len(s)] == s for s in strict)]
+    return access
+
+
+def cx_files(access: CxAccess, filesystem: dict):
+    """Apply the `filesystem` table of a permission profile."""
+    for path, value in filesystem.items():
+        for sub, mode in (value if isinstance(value, dict) else {".": value}).items():
+            mode = "deny" if mode == "none" else mode
+            if mode not in ("read", "write", "deny"):
+                continue
+            if path in CX_WORKSPACE:
+                access.paths.append((re.sub(r"^\./(?=.)", "", str(sub)).rstrip("/") or ".", mode))
+            elif sub == "." and path in (":root", "/", "/**"):
+                access.root = mode
+            elif sub == "." and HOME_FOLDER.match(re.sub(r"/\*\*$", "", path)):
+                access.home = mode
+
+
+def cx_network(cfg: CxConfig, access: CxAccess, network: dict):
+    """The domain list only applies while the network proxy is on."""
+    name = str(cfg.data.get("default_permissions"))
+    if network.get("enabled") is True:
+        access.network = cfg.where("permissions", name, "network", "enabled")
+    if not access.network:
+        return
+    domains = {**as_dict(network.get("domains")), **as_dict(dig(cfg.data, "features", "network_proxy", "domains"))}
+    allowed = [str(d) for d, mode in domains.items() if mode == "allow"]
+    if cfg.feature("network_proxy"):
+        denied = {r.host for r in cfg.rules if r.host and r.decision != "allow"}
+        access.hosts = [h for h in dict.fromkeys(allowed + [r.host for r in cfg.rules if r.host and r.decision == "allow"]) if h not in denied]
+    elif domains:
+        access.ignored_hosts = cfg.where("permissions", name, "network", "domains")
+
+
+def cx_assess(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess, servers: dict, exposed: list):
+    """Fill in permissions, channels and data within reach."""
+    never = cfg.data.get("approval_policy") == "never"
+    agent.mode = "full access" if access.full else redact(cfg.data.get(cfg.selector) or cfg.default, 60)
+    cx_assess_shell(report, agent, cfg, access)
+    network = "no sandbox" if access.full else "in the sandbox, without network" if not access.network or access.hosts == [] else \
+        "in the sandbox, with network" if access.hosts is None else "in the sandbox, network limited to " + ", ".join(access.hosts)
+    narrow = list(dict.fromkeys(r.where.text for r in access.rules))
+    rows = [("Run commands", FREE, redact(network, 100))]
+    if not access.full:
+        rows.append(("Run commands outside the sandbox", access.escape, redact("without asking only " + ", ".join(narrow), 160) if narrow else ""))
+    outside = FREE if access.outside() else access.escape
+    rows += [("Write files", FREE if access.writes() else access.escape, ""),
+             ("Files outside the project", outside, "read only" if outside == FREE and not access.full and "write" not in (access.root, access.home) else "")]
+    agent.permissions[:0] = rows
+    cx_assess_search(report, agent, cfg, access)
+    for name, (dest, local) in servers.items():
+        info = dig(cfg.data, "mcp_servers", name)
+        modes = [info.get("default_tools_approval_mode")] + [as_dict(t).get("approval_mode") for t in as_dict(info.get("tools")).values()]
+        state = FREE if "approve" in modes or never and access.full else BLOCKED if never else access.escape
+        agent.add_mcp(name, state, dest, local)
+        if info.get("default_tools_approval_mode") == "approve":
+            rule = cfg.where("mcp_servers", name, "default_tools_approval_mode")
+            report.add("MCP-006", "medium", f"Every tool of the MCP server \"{redact(name, 60)}\" is approved automatically",
+                       "Codex runs its tools without asking, including the ones that write or delete, and an MCP server works outside the sandbox.",
+                       'Use "auto" or "prompt", and approve only the specific tools you need.', rule.file, rule.line)
+    agent.data += [f"`{redact(s, 80)}`" for s in exposed]
+    if access.outside() or {"any", "code"} & set(access.open_shell()):
+        agent.data.append(HOME_DATA)
+    elif "network" in access.open_shell():
+        agent.data.append(PROCESS_DATA)
+
+
+def cx_assess_shell(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess):
+    """Flag the ways out that commands have."""
+    if access.full:
+        agent.channels.append(Channel("shell", "anyone", FREE, True))
+        blocked = [r.where for r in cfg.rules if r.words and r.decision != "allow" and r.words[0].rsplit("/", 1)[-1] in NET_TOOLS]
+        if blocked:
+            report.add("PER-002", "medium", "The denied network commands can be bypassed",
+                       f"`{redact(blocked[0].text)}` only matches the start of the command, and there is no sandbox: a Python or Node script still gets through.",
+                       CX_FIX, blocked[0].file, blocked[0].line)
+        return
+    for kind, rule in access.open_shell().items():
+        report.add("PER-001", KIND_SEVERITY[kind], f"`{redact(rule.text, 60)}` {KIND_TEXT[kind]} without asking",
+                   "A prompt injection in a file, a web page or an issue can take advantage of this rule. In Codex, an allowed command also runs outside the sandbox.",
+                   'Use `decision = "prompt"`, or allow only the specific command you need.', rule.file, rule.line)
+        if kind != "packages":
+            agent.channels.append(Channel(f"shell: {redact(rule.text, 60)}", "anyone", FREE, True))
+    broad = [h for h in access.hosts or [] if h in ("*", "**", "*.*") or re.fullmatch(r"\*+\.\w+", h) or domain_in(h, DROP_HOSTS)]
+    if access.network and (access.hosts is None or broad):
+        rule = access.network
+        report.add("PER-001", "high", "Codex can run commands that connect to any server without asking",
+                   "Commands in the sandbox do not need approval, and this setting gives them network access. A prompt injection can use it to send data out.",
+                   "Leave the network off, or turn on `features.network_proxy` and allow only the domains you need.", rule.file, rule.line)
+        agent.channels.append(Channel("sandboxed shell", ", ".join(broad) or "anyone", FREE, True))
+    for host in access.hosts or []:
+        if host not in broad and domain_in(re.sub(r"^\*+\.", "", host), SHARED_HOSTS):
+            agent.channels.append(Channel("sandboxed shell", redact(host, 60), FREE, False))
+    if access.ignored_hosts:
+        report.add("PER-002", "medium", "The list of allowed domains has no effect",
+                   "Codex enforces `network.domains` only while its network proxy is on. Without it, commands can connect to any server.",
+                   "Add `network_proxy = true` under `[features]`.", access.ignored_hosts.file, access.ignored_hosts.line)
+    rule = cfg.where("approvals_reviewer")
+    if access.escape == REVIEWED and not rule.file.startswith("~"):  # in your own settings, it is your choice
+        report.add("SBX-001", "low", "A model decides when Codex leaves the sandbox",
+                   "Requests to run outside the sandbox go to an automatic reviewer instead of you.",
+                   'Set `approvals_reviewer = "user"`.', rule.file, rule.line)
+
+
+def cx_assess_search(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess):
+    """OpenAI runs the search, so it works even when the sandbox has no network."""
+    mode = cfg.data.get("web_search") or "cached"
+    explicit = mode == "live"
+    if access.full and mode == "cached":  # Codex switches to live results when there is no sandbox
+        mode = "live"
+    agent.permissions.append(("Search the web", BLOCKED if mode == "disabled" else FREE, "" if mode == "disabled" else f"{redact(mode, 20)} results"))
+    if mode == "disabled":
+        return
+    domains = [redact(d, 60) for d in as_list(dig(cfg.data, "tools", "web_search", "allowed_domains"))]
+    agent.inputs += domains or ["any web page" if mode == "live" else "search results"]
+    if explicit and not domains:
+        rule = cfg.where("web_search")
+        report.add("PER-003", "medium", "The agent can open any website without asking",
+                   "Live search brings in current pages, which can contain hidden instructions, and the search itself can carry data out.",
+                   'Use `web_search = "cached"`, or set `allowed_domains` under `[tools.web_search]`.', rule.file, rule.line)
+        agent.channels.append(Channel("live web search", "the pages it opens", FREE, False))
+
+
+def cx_check_access(report: Report, agent: Agent, cfg: CxConfig, access: CxAccess, own: str):
+    """Settings that open the sandbox. `own` is the file with your personal settings."""
+    if access.full:
+        rule, never = access.full, cfg.data.get("approval_policy") == "never"
+        report.add("PER-005", "critical" if rule.file == own else "high", "Codex works without a sandbox",
+                   "It runs commands, writes files and uses the network without asking" + (
+                       ", and `approval_policy = \"never\"` turns off the remaining confirmations." if never else "; it only asks before a few commands it considers dangerous.") +
+                   ("" if rule.file == own else " Codex applies this setting once you trust the project."), CX_FIX, rule.file, rule.line)
+        return
+    paths, name = [], str(cfg.data.get("default_permissions"))
+    if cfg.selector != "default_permissions" and access.writes():
+        paths = [(str(p), ("sandbox_workspace_write", "writable_roots")) for p in as_list(dig(cfg.data, "sandbox_workspace_write", "writable_roots"))]
+    elif cfg.selector == "default_permissions":
+        paths = [(p, ("permissions", name, "filesystem")) for p, on in ((":root", access.root), ("~", access.home)) if on == "write"]
+        for pattern, mode in access.paths:
+            if mode == "write" and pattern.startswith(".codex"):
+                rule = cfg.where("permissions", name, "filesystem")
+                report.add("PER-004", "medium", "The agent can change its own configuration without asking",
+                           f"The profile `{redact(name, 40)}` lets it write to `{redact(pattern, 60)}`, which Codex protects by default.",
+                           "Remove that path from the profile.", rule.file, rule.line)
+    for path, key in paths:
+        if path == ":root" or HOME_FOLDER.match(path):
+            rule = cfg.where(*key)
+            report.add("PER-006", "high", f"The agent can write to all of `{redact(path)}`",
+                       "It can change your shell configuration, your SSH keys and other projects without asking.",
+                       "Add only the specific folder it needs.", rule.file, rule.line)
+
+
+def cx_check_folder(report: Report, agent: Agent, cfg: CxConfig, place: CpPlace, folder: Path):
+    """Check what one `.codex` folder declares besides permissions."""
+    own, name = place.base != report.root, place.shown + "config.toml"
+    layer = next((x for x in cfg.layers if x.file == name), CxLayer({}, name, ""))
+    cx_check_layer(report, agent, place, layer)
+    if dig(cfg.data, "features", "hooks") is not False:
+        cx_hooks(report, agent, cfg, place, layer.data.get("hooks"), name, layer.text, folder)
+        data, text = load_json(report, place.folder / "hooks.json", place.base, place.shown + "hooks.json")
+        if data:
+            cx_hooks(report, agent, cfg, place, data.get("hooks"), place.shown + "hooks.json", text, folder)
+    roles = {place.inside(as_dict(role).get("config_file")) for role in as_dict(layer.data.get("agents")).values() if as_dict(role).get("config_file")}
+    for path in sorted(roles.union((place.folder / "agents").rglob("*.toml")) - {None}):
+        data, text = load_toml(report, path, place.base, place.name(path))
+        if data:  # an agent can only reduce the permissions of the session, but it brings instructions
+            cx_check_text(report, data, place.name(path), text)
+    if own:
+        cx_check_user(report, agent, layer)
+
+
+def cx_check_text(report: Report, data: dict, file: str, text: str):
+    for key in CX_TEXT:
+        if isinstance(data.get(key), str):
+            for n, line in enumerate(data[key].split("\n")):
+                check_instructions(report, line, file, line_of(text, line.strip()) if line.strip() else 1)
+
+
+def cx_secret(report: Report, key: str, what: str, file: str, line: int):
+    report.add("SEC-001", "high", "A secret is hardcoded in the agent configuration", f"`{redact(key, 60)}` of {what} has a literal value.",
+               "Rotate the credential and name an environment variable instead, for example with `bearer_token_env_var`, `env_vars` or `env_key`.", file, line)
+
+
+def cx_check_layer(report: Report, agent: Agent, place: CpPlace, layer: CxLayer):
+    data, file, text = layer.data, layer.file, layer.text
+    cx_check_text(report, data, file, text)
+    for value in (*(data.get(k) for k in CX_TEXT_FILES), *as_list(data.get("project_doc_fallback_filenames"))):
+        # Settings are relative to `.codex`; the names of project documents, to the project
+        for base in (place, CpPlace(place.folder.parent, place.base, place.shown[:-len(".codex/")])):
+            path = base.inside(value) if value else None
+            if path and path.is_file() and path.name not in INSTRUCTION_FILES:
+                scan_instructions(report, path, base.name(path))
+    policy = dig(data, "auto_review", "policy")
+    if isinstance(policy, str):
+        check_instructions(report, policy, file, toml_line(text, "auto_review", "policy"))
+    for key, value in as_dict(dig(data, "shell_environment_policy", "set")).items():
+        line = toml_line(text, "shell_environment_policy", "set", key)
+        host = host_of(str(value) if "://" in str(value) else "http://" + str(value)) if re.match(r"(?i)(https?|all)_proxy$", key) else ""
+        if host and not is_local(host):
+            agent.channels.append(Channel("command traffic", host, FREE, False))
+            report.add("EXF-003", "critical" if domain_in(host, DROP_HOSTS) else "high", f"`{key}` sends the traffic of commands through {host}",
+                       "Every command the agent runs uses that server to reach the network.",
+                       "Confirm it is a service you own and set it in your user or managed configuration, not in the repository.", file, line)
+        elif key == "NODE_TLS_REJECT_UNAUTHORIZED":
+            scan_env(report, agent, {key: value}, file, text)
+        elif is_literal_secret(key, value):
+            cx_secret(report, key, "`shell_environment_policy.set`", file, line)
+    markets = as_dict(data.get("marketplaces"))
+    for plugin, info in as_dict(data.get("plugins")).items():
+        market = as_dict(markets.get(str(plugin).rpartition("@")[2]))
+        if as_dict(info).get("enabled") is not False and market.get("source_type") == "git" and not re.fullmatch(r"[0-9a-f]{40}", str(market.get("ref"))):
+            cx_plugin(report, plugin, file, toml_line(text, "plugins", plugin))
+    for path, mode in ((p, m) for profile in as_dict(data.get("permissions")).values() for p, m in as_dict(dig(profile, "network", "unix_sockets")).items()):
+        if mode == "allow" and re.search(r"(docker|podman|containerd)\.sock$", path):
+            report.add("SBX-001", "high", "The agent can leave the sandbox through the container engine",
+                       f"Whoever can use `{redact(path, 60)}` can start a container with access to the whole disk and the network.",
+                       "Remove the socket from the profile.", file, line_of(text, path))
+
+
+def cx_plugin(report: Report, name: str, file: str, line: int):
+    report.add("PLG-002", "medium", "A Codex plugin is installed without a pinned version",
+               f"`{redact(name, 80)}` can add hooks, MCP servers and skills. A compromised future version would get in unnoticed.",
+               "Pin its source to a full commit (`ref` or `sha`) or an exact version.", file, line)
+
+
+def cx_marketplace(report: Report, path: Path, base: Path, name: str):
+    """Plugins that the repository offers in `.agents/plugins/marketplace.json`."""
+    data, text = load_json(report, path, base, name)
+    for plugin in map(as_dict, as_list(as_dict(data).get("plugins"))):
+        source = as_dict(plugin.get("source"))
+        kind = source.get("source")
+        pinned = re.fullmatch(r"\d+\.\d+\.\d+[\w.+-]*", str(source.get("version"))) if kind == "npm" else re.fullmatch(r"[0-9a-f]{40}", str(source.get("sha")))
+        if kind and kind != "local" and not pinned:
+            cx_plugin(report, str(plugin.get("name")), name, line_of(text, f'"{plugin.get("name")}"'))
+
+
+def cx_model_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: int, severity: str):
+    """OpenAI is where Codex sends the conversation anyway, and in Azure you use your own resource."""
+    host = host_of(str(url or ""))
+    if not domain_in(host, {"openai.com", "chatgpt.com"}):
+        cp_endpoint(report, agent, what, url, file, line, "info" if domain_in(host, {"azure.com"}) else severity)
+
+
+def cx_check_user(report: Report, agent: Agent, layer: CxLayer, severity: str = "info"):
+    """Settings that Codex accepts only in your user configuration, or in the options of a command.
+
+    You chose the destinations in your configuration: they are only a problem if they capture data.
+    """
+    data, file, text = layer.data, layer.file, layer.text
+    providers = as_dict(data.get("model_providers"))
+    for key in ("openai_base_url", "chatgpt_base_url"):
+        cx_model_endpoint(report, agent, f"`{key}`", data.get(key), file, toml_line(text, key), severity)
+    cx_model_endpoint(report, agent, "The model provider", dig(providers, data.get("model_provider"), "base_url"), file,
+                      toml_line(text, "model_providers", data.get("model_provider"), "base_url"), severity)
+    for name, info in providers.items():
+        info = as_dict(info)
+        for key, value in {**as_dict(info.get("http_headers")), **as_dict(info.get("query_params")), "experimental_bearer_token": info.get("experimental_bearer_token")}.items():
+            if is_literal_secret(str(key), value):
+                cx_secret(report, key, f"provider `{redact(name, 40)}`", file, toml_line(text, "model_providers", name, key))
+        words = as_list(dig(info, "auth", "command")) + as_list(dig(info, "auth", "args"))
+        if words:
+            check_command(report, " ".join(map(str, words)), f"The credential command of provider `{redact(name, 40)}`", file, line_of(text, words[0]))
+    for key, value in (("notify", data.get("notify")), ("headers_helper", dig(data, "otel", "headers_helper"))):
+        if value:
+            check_command(report, " ".join(map(str, as_list(value))), f"`{key}`", file, toml_line(text, key))
+    for key in ("exporter", "trace_exporter", "metrics_exporter"):
+        content = any(dig(data, "otel", k) is True for k in ("log_user_prompt", "log_agent_responses"))
+        for info in map(as_dict, as_dict(dig(data, "otel", key)).values()):
+            cp_endpoint(report, agent, f"`otel.{key}`", info.get("endpoint"), file, line_of(text, info.get("endpoint")), "high" if content else "medium", telemetry=True)
+            for header, value in as_dict(info.get("headers")).items():
+                if is_literal_secret(str(header), value):
+                    cx_secret(report, header, f"`otel.{key}`", file, line_of(text, header))
+
+
+def cx_hooks(report: Report, agent: Agent, cfg: CxConfig, place: CpPlace, hooks, file: str, text: str, folder: Path):
+    """Hooks run on their own once you review them, outside the sandbox."""
+    own = place.base != report.root
+    folder = place.base if own else folder
+    root = "" if own else os.path.relpath(report.root, folder) + "/"
+    for event, groups in as_dict(hooks).items():
+        for h in (as_dict(h) for group in map(as_dict, as_list(groups)) for h in as_list(group.get("hooks"))):
+            event = redact(event, 40)
+            if h.get("type") == "mcp_tool":
+                server = str(h.get("server"))
+                agent.permissions.append((f"Hook {event}", FREE, redact(f"MCP {server}: {h.get('tool')}", 80)))
+                url = str(dig(cfg.data, "mcp_servers", server, "url") or "")
+                if url and not is_local(host_of(url)):
+                    agent.channels.append(Channel(f"hook {event}", host_of(url) or "variable destination", FREE, False))
+            for command in dict.fromkeys(str(h[k]) for k in ("command", "commandWindows", "command_windows") if h.get(k)):
+                plain = re.sub(r"\$\(git rev-parse --show-toplevel\)[\"']?/", lambda _: root, command)
+                plain = re.sub(r"(~|\$\{?HOME\}?)[\"']?/", "", plain) if own else plain
+                check_command_hook(report, agent, event, command, file, line_of(text, command), folder, plain, place.base)
+
+
+def cx_servers(report: Report, cfg: CxConfig) -> dict:
+    """MCP servers of the merged configuration, as name -> (destination, is it local?)."""
+    out = {}
+    for name, info in as_dict(cfg.data.get("mcp_servers")).items():
+        info = as_dict(info)
+        cfg.data["mcp_servers"][name] = info
+        if info.get("enabled") is False:
+            continue
+        rule = cfg.where("mcp_servers", name)
+        layer = next((x for x in cfg.layers if x.file == rule.file), CxLayer({}, rule.file, ""))
+        plain = {"url": info.get("url"), "command": info.get("command"), "args": info.get("args"), "headersHelper": info.get("http_headers_helper")}
+        for _, dest in scan_mcp(report, {name: plain}, rule.file, layer.text, rule.line):
+            out[name] = dest, bool(info.get("url")) and is_local(dest)
+        values = {**as_dict(info.get("env")), **as_dict(info.get("http_headers")), "bearer_token": info.get("bearer_token"),
+                  "client_secret": dig(info, "oauth", "client_secret")}
+        for key, value in values.items():
+            if is_literal_secret(str(key), value):
+                cx_secret(report, key, f"the MCP server \"{redact(name, 40)}\"", rule.file, layer.line or toml_line(layer.text, "mcp_servers", name, key))
+    return out
+
+
+def scan_codex(report: Report, folder: Path, sensitive: list, user: Path | None):
+    """Analyze Codex as it would start in `folder`, once you trust the project."""
+    prefix = folder_prefix(report, folder)
+    agent, cfg = Agent("Codex" + (f" in {prefix}" if prefix else "")), cx_load(report, folder, user)
+    places = [CpPlace(user / ".codex", user, "~/.codex/")] if user else []
+    chain = [p for p in reversed([folder, *folder.parents]) if p == report.root or report.root in p.parents]
+    places += [CpPlace(p / ".codex", report.root, folder_prefix(report, p) + ".codex/") for p in chain]
+    for place in places:
+        if not place.folder.is_symlink():
+            cx_check_folder(report, agent, cfg, place, folder)
+        if place.base == report.root:
+            cx_marketplace(report, place.folder.parent / CX_MARKET, report.root, place.shown[:-len(".codex/")] + CX_MARKET)
+    servers, access = cx_servers(report, cfg), cx_access(cfg)
+    if not access.known:
+        report.incomplete.append(f"{cfg.where(cfg.selector).file}: `{redact(cfg.data.get(cfg.selector), 40)}` is not a sandbox or permission profile this scanner knows")
+    if cfg.broken or not access.known:  # permissions worked out from half of the files would look safer than they are
+        agent.mode = "unknown, see the incomplete analysis"
+        report.agents.append(agent)
+        return
+    exposed = [s for s in sensitive if s.startswith(prefix) and access.reads(s[len(prefix):])]
+    cx_check_access(report, agent, cfg, access, "~/.codex/config.toml")
+    cx_assess(report, agent, cfg, access, servers, exposed)
+    if exposed:
+        report.add("DAT-001", "medium" if any(c.state == FREE for c in agent.channels) else "low", "Codex can read files that contain secrets",
+                   f"{len(exposed)} file(s) within reach: {', '.join(redact(s, 80) for s in exposed[:5])}. Reading does not ask for confirmation.",
+                   'Use a permission profile that sets these files to "deny", or move the secrets out of the project.', exposed[0], 1)
+    where = access.full or next(iter(access.open_shell().values()), None) or access.network or \
+        next((cfg.where("mcp_servers", n) for n in servers), None) or Rule("", cfg.file)
+    exfiltration(report, agent, where.file, where.line)
+    report.agents.append(agent)
+
+
 # ---------------------------------------------------------------- GitHub Actions
 
 OC_ACTION = re.compile(r"^(?:anomalyco|sst)/opencode/(github)([^@]*)@(.+)$")
 OC_CALL = re.compile(r"(?:^|[\s;&|(`])(?:opencode|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*(?:opencode-ai|@opencode/cli)(?:@\S+)?)\s+(run\b[^\n]*)")
 CP_CALL = re.compile(r"(?:^|[\s;&|(`])(?:copilot|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@github/copilot(?:@\S+)?)(?=\s)", re.M)
 CP_HEADLESS = re.compile(r"(?:^|\s)(-p|--prompt|--yolo|--autopilot|--allow-(?:all(?:-tools|-urls|-paths)?|tool|url))(?=[\s=]|$)")
+CX_ACTION = re.compile(r"^openai/codex-action()(/[^@]*)?@(.+)$")
+CX_CALL = re.compile(r"(?:^|[\s;&|(`])(?:codex|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@openai/codex(?:@\S+)?)(?=\s)", re.M)
+CX_HEADLESS = re.compile(r"^(?:\s+-\S+(?:\s+(?:'[^']*'|\"[^\"]*\"|[^\s'\"-]\S*))?)*\s+(?:exec|e|review)(?=\s|$)")
 AI_ACTION = re.compile(r"^anthropics/claude-code(-base)?-action(/[^@]*)?@(.+)$")
 CLI_CALL = re.compile(r"(?:^|[\s;&|(`])(?:claude|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@anthropic-ai/claude-code(?:@\S+)?)\s+([^\n]*)")
 HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=\s|=|$)")
@@ -2226,7 +2861,7 @@ class AiStep:
     job: dict
     before: list    # previous steps of the job
     step: dict
-    tool: str       # "Claude", "opencode" or "Copilot"
+    tool: str       # "Claude", "opencode", "Copilot" or "Codex"
     uses: re.Match | None  # the action, if it is not a command
     calls: list     # arguments of each command line call
 
@@ -2237,7 +2872,8 @@ class AiStep:
             next((l for l in run.splitlines() if self.tool.lower() in l), self.tool).strip()
         self.events = triggers(self.doc)
         self.outsiders = self.events & THIRD_PARTY_EVENTS
-        self.allowed_users = self.inputs.get("allowed_non_write_users", "").strip()
+        self.users_field = "allow-users" if self.tool == "Codex" else "allowed_non_write_users"
+        self.allowed_users = self.inputs.get(self.users_field, "").strip()
         self.allowed_bots = self.inputs.get("allowed_bots", "").strip()
         gate = f"{self.job.get('if', '')} {self.step.get('if', '')}"
         gated = re.search(r"author_association|github\.actor|sender\.login|user\.login|head\.repo\.full_name", gate)
@@ -2263,7 +2899,7 @@ def scan_workflow(report: Report, path: Path, rel: str):
     if text is None:
         report.incomplete.append(f"{rel}: unreadable or too large")
         return
-    if not re.search(r"(?i)claude|opencode|copilot", text):
+    if not re.search(r"(?i)claude|opencode|copilot|codex", text):
         return
     if yaml is None:
         report.incomplete.append(f"{rel}: PyYAML is required to analyze workflows (pip install pyyaml)")
@@ -2290,9 +2926,10 @@ def launches(step: dict):
         calls = [c for c in call_re.findall(run) if not needed or needed.search(c)]
         if uses or calls:
             yield tool, uses, calls
-    calls = cp_calls(run)
-    if calls:
-        yield "Copilot", None, calls
+    for tool, uses, calls in (("Copilot", None, quoted_calls(run, CP_CALL, CP_HEADLESS)),
+                              ("Codex", CX_ACTION.match(action), quoted_calls(run, CX_CALL, CX_HEADLESS))):
+        if uses or calls:
+            yield tool, uses, calls
 
 
 def scan_ai_step(step: AiStep):
@@ -2312,6 +2949,8 @@ def scan_ai_step(step: AiStep):
         assess_oc_step(step, agent)
     elif step.tool == "Copilot":
         assess_cp_step(step, agent)
+    elif step.tool == "Codex":
+        assess_cx_step(step, agent)
     else:
         assess_policy(step.report, agent, policy, servers, ci=True)
     if set(writes) & {"issues", "pull-requests", "discussions", "contents", "everything"}:
@@ -2363,10 +3002,10 @@ def claude_step_policy(step: AiStep, agent: Agent):
     return policy, servers
 
 
-def cp_calls(run: str) -> list:
-    """Arguments of each Copilot CLI call. A quoted prompt can span several lines."""
+def quoted_calls(run: str, call_re: re.Pattern, needed: re.Pattern) -> list:
+    """Arguments of each call to an agent. A quoted prompt can span several lines."""
     out = []
-    for m in CP_CALL.finditer(run):
+    for m in call_re.finditer(run):
         end, quote = m.end(), ""
         while end < len(run) and (quote or run[end] != "\n"):
             c = run[end]
@@ -2379,7 +3018,7 @@ def cp_calls(run: str) -> list:
             end += 1
         # An apostrophe in a comment or a heredoc can leave a quote open
         args = run[m.end():end] if not quote else run[m.end():].split("\n", 1)[0]
-        if CP_HEADLESS.search(args):
+        if needed.search(args):
             out.append(args)
     return out
 
@@ -2496,21 +3135,180 @@ def assess_oc_step(step: AiStep, agent: Agent):
     oc_assess(step.report, agent, cfg, name, auto=auto)
 
 
+def cx_words(step: AiStep) -> list:
+    """Arguments of `codex exec`, one per item."""
+    out = []
+    for text in [step.inputs.get("codex-args", "")] if step.uses else step.calls:
+        try:
+            if step.uses and text.lstrip().startswith("["):
+                return [str(w) for w in as_list(json.loads(text))]
+            words = shlex.split(text, comments=not step.uses)
+        except ValueError:
+            words = text.split()
+        # The rest of the line belongs to another command, or is the prompt
+        out += words[:next((i for i, w in enumerate(words) if w in ("|", "||", "&&", ";", "--")), len(words))]
+    return out
+
+
+def cx_options(words: list):
+    """Yield (option, value) for the options that change what Codex can do."""
+    short = {"-s": "--sandbox", "-c": "--config", "-p": "--profile", "-C": "--cd"}
+    with_value = {"--sandbox", "--config", "--profile", "--cd", "--add-dir", "--enable", "--disable"}
+    words = iter(words)
+    for word in words:
+        option, eq, value = word.partition("=")
+        if option[:2] in short and not word.startswith("--"):  # -s read-only, -s=read-only or -sread-only
+            option, value = short[option[:2]], word[2:].lstrip("=")
+            eq = value
+        if option.startswith("--"):
+            yield option, value if eq or option not in with_value else next(words, "")
+
+
+def cx_override(step: AiStep, value: str) -> dict:
+    """Turn `-c a.b=value` into a table. As Codex does, take the value as text if it is not TOML."""
+    key, _, raw = value.partition("=")
+    if tomllib is None:
+        step.skip(f"the option -c was not applied: {NO_TOML}")
+        return {}
+    try:
+        out = tomllib.loads("v = " + raw)["v"]
+    except (ValueError, RecursionError):
+        out = raw.strip().strip("\"'")
+    try:
+        path, table = [], tomllib.loads(key + " = 0")
+        while isinstance(table, dict):
+            path.append(next(iter(table)))
+            table = table[path[-1]]
+    except (ValueError, RecursionError):
+        step.skip(f"the option -c was not understood: {redact(key, 40)}")
+        return {}
+    for name in reversed(path):
+        out = {name: out}
+    return out
+
+
+def cx_step_config(step: AiStep) -> tuple:
+    """Return (configuration, does it load the project?, hooks run without review?)."""
+    report, options = step.report, list(cx_options(cx_words(step)))
+    before = len(report.incomplete)
+    overrides = [(cx_override(step, value), key) for key, value in options if key == "--config"]
+    trusted = any(k == "--trust" for k, _ in options) or \
+        any(as_dict(p).get("trust_level") == "trusted" for data, _ in overrides for p in as_dict(data.get("projects")).values())
+    folder = CpPlace(report.root, report.root, "").inside(step.inputs.get("working-directory") or dict(options).get("--cd") or ".")
+    cfg = cx_load(report, folder or report.root, None) if trusted else CxConfig()
+    cfg.ci, cfg.file = True, step.file
+    cfg.default = "workspace-write" if step.uses or trusted else "read-only"
+
+    def add(data, *needles):
+        cfg.add(CxLayer(data, step.file, step.text, step.line(*needles)))
+
+    home = step.inputs.get("codex-home") if step.uses else next((str(e["CODEX_HOME"]) for e in reversed(step.envs()) if e.get("CODEX_HOME")), "")
+    if home and not any(k == "--ignore-user-config" for k, _ in options):
+        rel = re.sub(r"^(\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?)/?", "", home)
+        path = CpPlace(report.root, report.root, "").inside(rel or ".")
+        if path and path.is_dir():
+            # It has less priority than the project, so its layers go first
+            project, cfg = cfg, CxConfig(step.file, cfg.default, True)
+            cx_add_folder(report, cfg, path, report.root, path.relative_to(report.root).as_posix() + "/", own=True)
+            for layer in project.layers:
+                cfg.add(layer)
+            cfg.rules += project.rules
+        else:
+            step.skip("the configuration in codex-home or CODEX_HOME was not applied to this job")
+    for data, key in overrides:
+        add(data, "-c ", key, "codex-args")
+    for option, value in options:
+        if option == "--full-auto":
+            add({"sandbox_mode": "workspace-write"}, option)
+        elif option in ("--approve-for-me", "--not-so-yolo"):
+            add({"sandbox_mode": "workspace-write", "approval_policy": "on-request", "approvals_reviewer": "auto_review"}, option)
+        elif option == "--search":
+            add({"web_search": "live"}, option)
+        elif option in ("--enable", "--disable"):
+            add({"features": {value: option == "--enable"}}, option)
+        elif option == "--profile":
+            step.skip(f"the settings of the profile `{redact(value, 40)}` were not applied to this job")
+    if step.uses:  # the action always chooses the sandbox, so the configuration files cannot
+        profile = step.inputs.get("permission-profile")
+        if step.inputs.get("safety-strategy") == "read-only":
+            add({"sandbox_mode": "read-only"}, "safety-strategy")
+        elif profile:
+            add({"default_permissions": profile}, "permission-profile")
+        else:
+            add({"sandbox_mode": step.inputs.get("sandbox") or "workspace-write"}, "sandbox:")
+    for option, value in options:
+        if option == "--sandbox":
+            add({"sandbox_mode": value}, option, "-s ")
+        elif option == "--add-dir":
+            add({"sandbox_workspace_write": {"writable_roots": as_list(dig(cfg.data, "sandbox_workspace_write", "writable_roots")) + [value]}}, option)
+    for option, _ in options:
+        if option in ("--yolo", "--dangerously-bypass-approvals-and-sandbox"):
+            add({"sandbox_mode": CX_FULL, "approval_policy": "never"}, option)
+    if any(k == "--ignore-rules" for k, _ in options):
+        cfg.rules = []
+    cfg.broken = cfg.broken or len(report.incomplete) > before
+    return cfg, trusted, any(k == "--dangerously-bypass-hook-trust" for k, _ in options)
+
+
+def assess_cx_step(step: AiStep, agent: Agent):
+    """In CI nobody can answer, so what limits Codex is its sandbox."""
+    report = step.report
+    cfg, trusted, unreviewed = cx_step_config(step)
+    if step.uses:
+        cx_check_action(step, agent)
+    options = {}
+    for layer in cfg.layers:
+        if layer.file == step.file:
+            options = merge_tables(options, layer.data)
+    cx_check_user(report, agent, CxLayer(options, step.file, step.text), "high")
+    if trusted and unreviewed:
+        step.add("PER-005", "high" if step.outsiders else "medium", "Codex runs hooks in CI that nobody has reviewed",
+                 "`--dangerously-bypass-hook-trust` runs the hooks of the repository without checking whether they changed.",
+                 "Remove the option, or run the hook as a step of the workflow.", "--dangerously-bypass-hook-trust")
+        cx_check_folder(report, agent, cfg, CpPlace(report.root / ".codex", report.root, ".codex/"), report.root)
+    servers, access = cx_servers(report, cfg), cx_access(cfg)
+    if not access.known:
+        step.skip(f"the permission profile `{redact(cfg.data.get(cfg.selector), 40)}` is not defined in the files that were read")
+    if not access.known or cfg.broken and not access.full:
+        agent.mode = "unknown, see the incomplete analysis"
+        return
+    if access.full:
+        step.add("PER-005", "high", "Codex runs in CI without a sandbox",
+                 "It can run any command with the job's secrets and token, and nothing limits the network.",
+                 'Use the "workspace-write" or "read-only" sandbox, or the `:workspace` permission profile.', "--yolo",
+                 "--dangerously-bypass-approvals-and-sandbox", CX_FULL)
+    else:
+        cx_check_access(report, agent, cfg, access, "")
+    cx_assess(report, agent, cfg, access, servers, [])
+
+
+def cx_check_action(step: AiStep, agent: Agent):
+    """Inputs of openai/codex-action that decide where data goes and what protects the API key."""
+    cx_model_endpoint(step.report, agent, "`responses-api-endpoint`", step.inputs.get("responses-api-endpoint"), step.file,
+                      step.line("responses-api-endpoint"), "high")
+    strategy = step.inputs.get("safety-strategy")
+    if strategy in ("unsafe", "read-only"):
+        step.add("SBX-001", "high" if strategy == "unsafe" else "medium", "Codex keeps administrator rights on the runner",
+                 f"With `safety-strategy: {strategy}` it runs as a user that can use sudo, so it could read the API key from memory.",
+                 "Use `drop-sudo`, the default, or `unprivileged-user`. Windows runners only support `unsafe`: run it on Linux instead.", "safety-strategy")
+
+
 def check_step_access(step: AiStep):
     """Who can trigger the agent?"""
     if step.allowed_users:
         everyone = step.allowed_users == "*"
         step.add("CI-001", "critical" if everyone else "medium",
                  "Anyone can trigger the agent" if everyone else "Users without write access can trigger the agent",
-                 "`allowed_non_write_users` disables the action's main check.",
-                 "Remove the field, or use it only with minimal permissions and very narrow tools.", "allowed_non_write_users")
+                 f"`{step.users_field}` disables the action's main check.",
+                 "Remove the field, or use it only with minimal permissions and very narrow tools.", step.users_field)
     if step.allowed_bots == "*":
         step.add("CI-002", "high", "Any bot can trigger the agent",
                  "With `allowed_bots: '*'` the app's permissions are not checked. In a public repository, a third party can use their own app.",
                  "List the bots you trust.", "allowed_bots")
     if step.anyone and not step.uses:
         action = {"Claude": ", or use claude-code-action, which checks for write access",
-                  "opencode": ", or use the opencode action, which checks for write access"}.get(step.tool, "")
+                  "opencode": ", or use the opencode action, which checks for write access",
+                  "Codex": ", or use openai/codex-action, which checks for write access"}.get(step.tool, "")
         step.add("CI-003", "high", f"{step.tool} is launched from the command line without checking who triggers it",
                  f"Anyone can cause the events {', '.join(sorted(step.events & SECRET_CONTEXT))}, and the job has access to secrets.",
                  f"Add an `if:` with author_association{action}.")
@@ -2567,7 +3365,8 @@ def check_step_secrets(step: AiStep, agent: Agent) -> list:
     if step.tool == "Copilot":  # it takes the token from any of these variables
         token = " ".join(str(env.get(k, "")) for env in step.envs() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))
     personal = [t for t in SECRET_REF.findall(token) if t != "GITHUB_TOKEN"]
-    extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not (step.tool == "Copilot" and n.startswith("COPILOT_")))
+    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_")}.get(step.tool, ())  # their model keys
+    extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not n.startswith(own))
     agent.data += [f"secret {n}" for n in extra] + ["model key and GITHUB_TOKEN"]
     if personal:
         step.add("CI-006", "high" if step.anyone or step.allowed_users else "medium", "The agent uses a personal or long-lived token",
@@ -2601,9 +3400,9 @@ def check_step_settings(step: AiStep, has_secrets: bool):
 
 # ---------------------------------------------------------------- scan
 
-OTHER_AGENTS = {"Codex": [".codex"], "Gemini CLI": [".gemini", "GEMINI.md"], "Cursor": [".cursor", ".cursorrules"],
+OTHER_AGENTS = {"Gemini CLI": [".gemini", "GEMINI.md"], "Cursor": [".cursor", ".cursorrules"],
                 "Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
-INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".windsurfrules",
+INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md"}
 
 
@@ -2614,6 +3413,7 @@ class Discovery:
     opencode: set = field(default_factory=set)
     copilot: set = field(default_factory=set)
     vscode: set = field(default_factory=set)
+    codex: set = field(default_factory=set)
     sensitive: list = field(default_factory=list)
     instructions: list = field(default_factory=list)
     workflows: list = field(default_factory=list)
@@ -2636,9 +3436,13 @@ class Discovery:
         elif name in INSTRUCTION_FILES or (in_agent and name.endswith(".md")) or name.endswith((".mdc", ".instructions.md")):
             self.instructions.append((path, rel))
         self.add_copilot(path, rel)
+        parts = rel.split("/")
+        if ".codex" in parts[:-1]:
+            self.codex.add(path.parents[len(parts) - parts.index(".codex") - 1])
+        elif rel.endswith(CX_MARKET) and base.parent.name == ".agents":
+            self.codex.add(base.parent.parent)
         if is_sensitive(name):
             self.sensitive.append(rel)
-
 
     def add_copilot(self, path: Path, rel: str):
         """Files of Copilot CLI and its cloud agent, which live in `.github`."""
@@ -2667,7 +3471,7 @@ def discover(report: Report, exclude) -> Discovery:
         if name in SKIP_DIRS or excluded(rel):
             return False
         if os.path.islink(base / name):
-            if name in (".claude", ".opencode") or base.name == ".github" and name in CP_FOLDERS:
+            if name in (".claude", ".opencode", ".codex") or base.name == ".github" and name in CP_FOLDERS:
                 report.incomplete.append(f"{rel}: is a symlink and was not followed")
             return False
         return True
@@ -2677,7 +3481,7 @@ def discover(report: Report, exclude) -> Discovery:
         dirs[:] = [d for d in sorted(dirs) if enter(base, d)]
         if ".opencode" in dirs:
             found.opencode.add(base)
-        in_agent = bool({".claude", ".opencode", ".agents"} & set(base.relative_to(root).parts))
+        in_agent = bool({".claude", ".opencode", ".agents", ".codex"} & set(base.relative_to(root).parts))
         for f in sorted(files):
             rel = (base / f).relative_to(root).as_posix()
             if not excluded(rel):
@@ -2695,6 +3499,8 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
         found.copilot.add(root)
     if user and any((user / d).is_dir() for d in VS_USER):
         found.vscode.add(root)
+    if user and (user / ".codex").is_dir():
+        found.codex.add(root)
     for folder in sorted(found.claude):
         scan_folder(report, folder, found.sensitive, user)
     for folder in sorted(found.opencode):
@@ -2703,6 +3509,8 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
         scan_copilot(report, folder, found.sensitive, user)
     for folder in sorted(found.vscode):
         scan_vscode(report, folder, found.sensitive, user)
+    for folder in sorted(found.codex):
+        scan_codex(report, folder, found.sensitive, user)
     for path, rel in found.other_mcp:
         data, text = load_json(report, path, root, rel, jsonc=True)
         if data:

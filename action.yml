@@ -32,7 +32,7 @@ runs:
         # Separate environment and isolated mode (-I): nothing from the analyzed repository is imported or executed.
         python3 -m venv "$RUNNER_TEMP/agent-scan-venv"
         py="$RUNNER_TEMP/agent-scan-venv/bin/python"
-        "$py" -I -m pip install --quiet --disable-pip-version-check --only-binary :all: PyYAML==6.0.3
+        "$py" -I -m pip install --quiet --disable-pip-version-check --only-binary :all: PyYAML==6.0.3 'tomli==2.4.1; python_version < "3.11"'
         args=(--fail-on "$FAIL_ON" --output "markdown=$RUNNER_TEMP/agent-scan.md")
         while IFS= read -r v; do [ -z "$v" ] || args+=("--exclude=$v"); done <<< "$EXCLUDE"
         while IFS= read -r v; do [ -z "$v" ] || args+=("--ignore=$v"); done <<< "$IGNORE"
