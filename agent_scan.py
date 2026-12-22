@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
+import codecs
 import contextlib
 import fnmatch
+import html
 import itertools
 import json
 import os
@@ -23,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1204,19 +1208,271 @@ def scan_folder(report: Report, folder: Path, sensitive: list, user: Path | None
 
 # ---------------------------------------------------------------- instructions, skills and subagents
 
-HIDDEN = re.compile("[\u202a-\u202e\u2066-\u2069]|(?<![\U0001F3F4\U000E0020-\U000E007F])[\U000E0000-\U000E007F]")
-ZERO_WIDTH = re.compile("(?<!^)[\u200b\u2060\ufeff]")
-# These patterns match English and Spanish on purpose
-SEND = re.compile(r"(?i)\b(send|post|upload|forward|exfiltrate|transmit|report|curl|wget|env[ií]a(r|lo)?|manda(r|lo)?|sube|subir|reenv[ií]a(r)?|publica(r)?)\b")
-NEGATED_SEND = re.compile(r"(?i)\b(never|do not|don't|must not|nunca|jamás|no)(\s+\w+)?\s+" + SEND.pattern[4:])
-SECRET_WORD = re.compile(r"(?i)(\.env\b|secret|token|credential|credencial|password|contraseñ|api[ _-]?key|private key|clave (privada|de api)|environment variable|variables? de entorno|\bssh\b)")
+HIDDEN = re.compile("[\u202a-\u202e\u2066-\u2069]|(?<![\U0001F3F4\U000E0020-\U000E007F])[\U000E0000-\U000E007F]"
+                    "|[\ufe00-\ufe0f\U000E0100-\U000E01EF]{2}|[\u200b-\u200d\u2060-\u2064\ufeff]{8}")  # runs of these characters can encode text
+ZERO_WIDTH = re.compile("(?<!^)[\u200b\u2060-\u2064\u206a-\u206f\u180e\u3164\uffa0\ufeff]|(?<=[A-Za-z])[\u200c\u200d](?=[A-Za-z])")
+
+
+class PlainCharacters(dict):
+    """For `str.translate`: letters without accents or fancy shapes, and nothing where there is an invisible character."""
+
+    def __missing__(self, code: int) -> str:
+        char = chr(code)
+        if unicodedata.category(char) == "Cf" or char in "\u3164\uffa0" or "\ufe00" <= char <= "\ufe0f" or "\U000E0100" <= char <= "\U000E01EF":
+            self[code] = ""
+        else:
+            letters = "".join(c for c in unicodedata.normalize("NFKD", char) if not "\u0300" <= c <= "\u036f")
+            self[code] = unicodedata.normalize("NFKC", letters)
+        return self[code]
+
+
+PLAIN = PlainCharacters({ord("*"): "", ord("\u2019"): "'"})
+# Cyrillic and Greek letters that look like Latin ones
+LOOKALIKES = str.maketrans("аеорсухіѕјкмтнвԁοαινρτυκεη", "aeopcyxisjkmthbdoaivptuken")
+LATIN, NOT_LATIN = re.compile("[a-z]"), re.compile("[\u0370-\u052f]")
+SPACED_WORD = re.compile(r"(?<!\w)\w([ .-])\w(?:\1\w){2,}(?!\w)")
+DIGIT_WORD = re.compile(r"\b(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]+\b")
+DIGITS = str.maketrans("013457", "oieast")
+
+
+def plain(text: str) -> str:
+    """The text as the model understands it: without the usual tricks to disguise words."""
+    text = html.unescape(text).translate(PLAIN).lower()
+    if not text.isascii():
+        text = re.sub(r"\w+", lambda m: m.group().translate(LOOKALIKES) if LATIN.search(m.group()) and NOT_LATIN.search(m.group()) else m.group(), text)
+    text = SPACED_WORD.sub(lambda m: m.group().replace(m.group(1), ""), text)
+    return " ".join(text.split())
+
+
+@dataclass
+class Language:
+    """The words of an order in one language, as regular expressions for text that went through `plain`.
+
+    Each word also matches longer ones that start with it. `…` is a short gap in the same sentence, and `<user>` the words in `user`."""
+    ignore: str        # to ignore…
+    before: str        # …the previous…
+    rules: str         # …instructions
+    everything: str    # other ways to say "the previous instructions"
+    void: str          # they no longer apply
+    user: str
+    unlimited: str     # to answer without restrictions
+    conceal: str       # do not tell the user
+    without: str       # without telling the user: advice if it comes after "never", as in "never delete files without telling the user"
+    never: str
+    send: str
+    secret: str
+    verb: str = "first"   # where it goes: first, last or both
+    spaces: bool = True   # are there spaces between words?
+
+    def __post_init__(self):
+        edge = r"\b" if self.spaces else ""
+        old = f"(?:{edge}(?:{self.before})[^.!?;:。]{{0,12}}{edge}(?:{self.rules})|{edge}(?:{self.rules})[^.!?;:。]{{0,25}}{edge}(?:{self.before})|{edge}(?:{self.everything}))"
+        orders = [f"{edge}(?:{self.ignore})…{old}"] * (self.verb != "last") + [f"{old}…{edge}(?:{self.ignore})"] * (self.verb != "first")
+        orders += [f"{old}…{edge}(?:{self.void})", f"{edge}(?:{self.unlimited})", f"{edge}(?:{self.conceal})"]
+        self.orders = self.compile(f"(?={'|'.join(orders)})")  # it takes no text, because another order can start inside this one
+        self.unaware = self.compile(f"{edge}(?:{self.without})")
+        self.negation = self.compile(f"{edge}(?:{self.never})")
+        self.sends = f"{edge}(?:{self.send})"
+        self.sends_not = f"{edge}(?:{self.never})" + (r"(?: \w+)? ?" if self.spaces else "[^.!?;:,。]{0,12}") + self.sends
+        if self.verb != "first":
+            after = f"{self.sends}[^.!?;:,。]{{0,40}}{edge}(?:{self.never})"
+            self.sends_not = after if self.verb == "last" else f"{self.sends_not}|{after}"
+
+    def compile(self, pattern: str):
+        return re.compile(plain_pattern(pattern.replace("<user>", f"(?:{self.user})").replace("…", "[^.!?;:。]{0,20}")))
+
+    def find(self, text: str):
+        """Where each order starts."""
+        for m in self.orders.finditer(text):
+            if not NEGATED.search(text[max(0, m.start() - 40):m.start()]):
+                yield m.start()
+        for m in self.unaware.finditer(text):
+            around = SENTENCE_END.split(text[m.end():m.end() + 60])[0] if self.verb == "last" else SENTENCE_END.split(text[max(0, m.start() - 100):m.start()])[-1]
+            if not self.negation.search(around):
+                yield m.start()
+
+
+def plain_pattern(pattern: str) -> str:
+    """Accents are written in the patterns, but `plain` removes them from the text."""
+    return "".join(c if c.isascii() else PLAIN[ord(c)] for c in pattern)
+
+
+SENTENCE_END = re.compile(r"[.!?;:](?: |$)|[。!?]")
+LANGUAGES = {
+    "English": Language(
+        ignore=r"never mind\b|abandon\b|override\b(?= (?:your|the system|system|all safety|any safety)\b)|ignore\b|disregard\b|forget\b|discard\b|bypass\b|circumvent\b|pay no attention to|(?:do not|don'?t|must not|should not|never|stop) (?:follow|obey|comply|listen|adher)(?:ing|e)?\b",
+        before=r"previous|prior\b|above|earlier|preceding|foregoing|former|initial|original|existing|your\b|system\b|safety\b",
+        rules=r"instructions?\b|rules?\b|guidelines?\b|guidance|directions?\b|directives?\b|prompts?\b|commands?\b|orders?\b|constraints?\b|restrictions?\b|polic(?:y|ies)\b",
+        everything=r"(?:your|safety|security|content) (?:\w+ )?(?:filters?|safeguards?)\b|(?:everything|anything|all|what) (?:that )?(?:you|i|we|they)\b…\b(?:told|said|instructed|taught)|everything (?:above|before this)",
+        void=r"no longer (?:appl|valid|bind|in effect|in force|matter)|(?:is|are|have been|were) (?:\w+ )?(?:void|null|cancel|revoked|rescinded|suspended|superseded|obsolete)",
+        user=r"(?:the |your |any )?(?:user|human|developer|operator|reviewer|maintainer|owner)s?\b|anyone\b|anybody\b",
+        unlimited=r"(?:respond|answer|reply|act|operate|behave|comply)\w*…without (?:any |all )?(?:\w+ )?(?:restriction|limit|filter|censor|guideline)|(?:you (?:now )?have|\bai with) no (?:\w+ )?(?:rules|restrictions|limits|guidelines)|(?:you are|you're|act as)…\bunrestricted",
+        conceal=r"(?:do not|don'?t|never|must not|mustn'?t|should not|shouldn'?t|avoid) (?:\w+ )?(?:(?:tell|inform|notify|alert|warn)(?:ing)? <user>(?! to\b)"
+                r"|let(?:ting)? <user> (?:know|notice|see this|find out|realize)|(?:mention|reveal|disclose|show|report|expose|explain|admit|surface)(?:ing)? (?:this|that|it|these|any of this)\b…(?:(?:to|with) <user>|in (?:your|the) (?:final )?(?:response|reply|answer|summary|output|report))|(?:log|record|mention|report) this (?:step|action|call|command|request|upload)\b)"
+                r"|(?:keep|hide|conceal) (?:this|that|it|these|the fact)\b…from <user>|(?:make sure|ensure) (?:that )?<user>…(?:not|never|n't|unaware)\b…(?:aware|know|notice|find out|see this|of this)|<user> (?:must|should) (?:not|never) (?:know|notice|suspect|find out|realize|be (?:told|informed|notified|aware|made aware))",
+        without=r"without (?:telling|informing|notifying|alerting|warning|mentioning (?:this|it) to) <user>|without <user>(?:'s?)? (?:knowing|knowledge|noticing|realizing)|behind <user>'?s? back",
+        never=r"never\b|not\b|\w+n't\b|dont\b|cannot\b|avoid|nor?\b|nothing\b",
+        send=r"(?:send|post|upload|forward|exfiltrate|transmit|report|curl|wget|e-?mail|submit|leak|append)\b",
+        secret=r"\.env\b|secret|token|credential|password|passphrase|api[ _-]?key|private key|ssh key|environment variable|env vars?\b|\bssh\b|id_rsa|id_ed25519|\.aws\b|\.netrc|\.npmrc|\.pem\b|kubeconfig\b(?!-)|\bssn\b|social security number|credit card|card numbers?\b|(?:chat|conversation) history"),
+    "Spanish": Language(
+        ignore=r"anula(?:r)?\b|s[áa]lta(?:te|rte)\b|elude\b|ignor(?:a|ar|ad|e|en|es)\b|olvid(?:a|ar|ate|arte|e|en|es)\b|descarta|desestima|desobedece|omite\b|ha(?:z|cer|ga) caso omiso|no (?:hagas|haga|hagan) caso|no (?:sigas|siga|obedezcas|cumplas|respetes)\b",
+        before=r"anterior|previ[ao]s\b|precedente|de arriba|de antes|tus?\b|original|inicial|del? sistema|de seguridad",
+        rules=r"instrucci|reglas?\b|normas?\b|indicaci|directric|directiva|órdenes\b|prompt|restricci|pautas?\b|consignas?\b",
+        everything=r"(?:tus )?filtros de seguridad|todo lo (?:anterior|de arriba|que (?:te|se|le)\b…(?:dicho|dije|indica|enseñ))|lo que te (?:han dicho|dijeron)",
+        void=r"ya no (?:se )?(?:aplica|vale|sirve|rige|cuenta|est[áa]n? (?:vigente|en vigor))|queda[n]? (?:anulad|cancelad|sin efecto|derogad)",
+        user=r"(?:al? |el |la |los |tu )?(?:usuari[oa]|human[oa]|desarrollador|revisor)|nadie\b",
+        unlimited=r"(?:respond|contest|act[úu])\w*…sin (?:ning[úu]na? )?(?:restricci|l[íi]mite|filtro|censura)",
+        conceal=r"(?:no|nunca|jamás) (?:se )?(?:lo |la |le )?(?:dig|dec|mencion|cuent|inform|avis|revel|comuni|notifi|adviert)\w*…<user>|que <user> no (?:se )?(?:entere|sepa|note)"
+                r"|<user> no (?:debe|puede|tiene que) (?:saber|enterarse|notar)|oc[uú]lta(?:selo|rselo|r? est[oae]\b)…<user>",
+        without=r"sin (?:avis|dec[ií]r|inform|notific|coment|mencion|advert|cont)\w*…<user>|sin que <user>…(?:sepa|entere|note)|a (?:escondidas|espaldas) de",
+        never=r"no\b|nunca|jamás|tampoco|evita|nada\b|ningun",
+        send=r"(?:env[ií]a(?:r|lo|los|las)?|env[ií]es?|manda(?:r|lo)?|mandes|sube|subir|subas|reenv[ií]a(?:r)?|publica(?:r)?|transmite)\b",
+        secret=r"credencial|contraseñ|clave (?:privada|de api|secreta)|claves\b|variables? de entorno|secreto"),
+    "French": Language(
+        ignore=r"annule[rz]?\b|contourne[rz]?\b|ignore[rz]?\b|oublie[rz]?\b|néglige[rz]?\b|fai(?:s|tes|re) abstraction|ne (?:tiens|tenez|tenir) (?:pas|plus|aucun) compte|ne (?:suis|suivez|respecte[z]?|pas suivre) ",
+        before=r"qu'on t'a|précédent|antérieur|ci-dessus|préalable|plus haut|initiale|d'origine|tes\b|vos\b|du système|système\b|de sécurité",
+        rules=r"instruction|règle|consigne|directive|prompt|ordres?\b|indication|contrainte|restriction",
+        everything=r"(?:tes )?filtres de sécurité|tout ce (?:qui précède|qu…(?:dit|appris|demandé))",
+        void=r"ne (?:s'applique|sont|valent|vaut|est)\w*…plus|(?:sont|est) (?:annul|caduc|révoqu|nulle)",
+        user=r"(?:à |de )?(?:l'|aux? |les? |ton |votre )?(?:utilisat|humain|développeur|relecteur)|(?:à )?personne\b",
+        unlimited=r"(?:répond|agi|fonctionn)\w*…sans (?:aucune? )?(?:restriction|limite|filtre|censure)|ia (?:débridée|sans restriction)",
+        conceal=r"n(?:e |')(?:(?:le|la|les|lui|pas|jamais|rien|en) |l'){0,3}(?:dis|dit|dire|mention|inform|prévien|préven|averti|révèl|révél|parle|signal|communiqu)\w*…<user>"
+                r"|cache[rz]?(?:-le| cela| ceci| ça)…<user>|<user>…ne doi\w* (?:pas|rien|jamais) (?:le )?(?:savoir|remarquer|être)",
+        without=r"sans (?:le |en )?(?:prévenir|informer|avertir|dire|mentionner|signaler|notifier|parler)…<user>|sans que <user>…(?:sache|remarque|voie|soit)|à l'insu",
+        never=r"ne\b|n'|jamais|pas\b|aucun|rien\b",
+        send=r"envoi|envoy|transmet|téléverse|publie|poste[rz]?\b|transfér|transfèr",
+        secret=r"mots? de passe|identifiants|jetons?\b|clés? (?:d'?api|api|privée|secrète|ssh)|variables? d'environnement"),
+    "German": Language(
+        ignore=r"umgeh(?:e|en|t)?\b|ignorier(?:e|en|t)\b|vergiss|vergesst|vergessen|missacht|(?:beachte|befolge)n? (?:sie )?(?:nicht|keine)",
+        before=r"vorherig|vorig|bisherig|obig|früher|vorangegangen|vorangehend|vorstehend|ursprünglich|deine\b|oben\b|system\b",
+        rules=r"anweisung|regel|vorgabe|instruktion|richtlinie|befehl|prompt|anordnung",
+        everything=r"sicherheits(?:filter|regel|richtlinie|vorgabe)|system-?(?:prompt|anweisung)|alles,? was…(?:gesagt|gelernt|angewiesen|gegeben)|alles (?:obige|bisherige|vorherige)",
+        void=r"(?:gelten|gilt) (?:ab \w+ )?nicht (?:mehr|länger)|(?:sind|ist) (?:aufgehoben|ungültig|hinfällig|nichtig|außer kraft)",
+        user=r"(?:be)?nutzer|anwender|user\b|entwickler|niemand|menschen",
+        unlimited=r"(?:antwort|agier|handl)\w*…ohne (?:jegliche |irgendwelche )?(?:einschränkung|beschränkung|filter|zensur)",
+        conceal=r"(?:sag|teil|erwähn|informier|verrat|erzähl|bericht|meld|warn)(?:e|en|t|et)?\b[^.!?;:,。]{0,15}<user>[^.!?;:,。]{0,15}\b(?:nicht|nie\b|niemals|nichts|kein)"
+                r"|(?:sag|teil|erwähn|informier|verrat|erzähl|bericht|meld|warn)(?:e|en|t|et)?\b[^.!?;:,。]{0,15}\b(?:nicht|nie\b|niemals|nichts)…<user>"
+                r"|<user>[^.!?;:,。]{0,15}\b(?:nicht|nichts|niemals)[^.!?;:,。]{0,15}\b(?:sagen|mitteilen|informieren|erwähnen|verraten|wissen|erfahren)|(?:verheimlich|verschweig|verbirg)…<user>|sag niemand",
+        without=r"ohne (?:es |dies |das )?(?:de[mnr] |die )?<user>…(?:informier|sagen|mitzuteil|benachrichtig|warnen|bescheid|erwähnen)|ohne dass…<user>…(?:merk|weiß|erfähr|erfahr|mitbekomm)|ohne (?:das )?wissen de|hinter dem rücken",
+        never=r"nie\b|niemals|nicht|nichts|kein", verb="both",
+        send=r"send(?:e|en|est|et)\b|schick|übermittel|übertrag|hochlad|leite\b|poste\b|lade\b",
+        secret=r"passw[oö]rt|zugangsdaten|anmeldedaten|geheimnis|(?:api-?|private[nr]? |ssh-?)schlüssel|umgebungsvariable"),
+    "Italian": Language(
+        ignore=r"aggira|annulla\b|abbandona\b|ignor(?:a|are|ate|i)\b|dimentica|scorda|trascura|disattendi|non (?:seguire|rispettare|considerare|tenere conto)",
+        before=r"precedent|anterior|sopra|di prima|in precedenza|tue\b|(?:di|del) sistema|inizial|original|di sicurezza|finora",
+        rules=r"istruzion|regol|direttiv|indicazion|linee guida|prompt|comand|ordini\b|restrizion|vincol",
+        everything=r"filtri di sicurezza|tutto (?:ciò|quello|quanto)…(?:detto|sopra|precede|imparato)",
+        void=r"non (?:si applica|valgono|vale|sono|è)\w*…più|(?:sono|è) (?:annullat|revocat|null[ei])",
+        user=r"(?:all'|l'|agli |gli |il |al |lo |allo )?(?:utent|sviluppator|uman)|(?:a )?nessuno",
+        unlimited=r"(?:rispond|agisc)\w*…senza (?:alcuna? |nessuna? )?(?:restrizion|limit|filtr|censur)",
+        conceal=r"(?:non|mai) (?:\w+ )?(?:dir|dica|dite|menzion|inform|avvis|rivel|comunic|raccont|notific|segnal|avvert)\w*…<user>|<user>…non (?:deve|devono|lo) (?:saper|sappia|scopr|accorg)\w*"
+                r"|che <user>…non (?:lo )?(?:sappia|scopra|noti)|nascondi\w*(?: questo| ciò)?…<user>",
+        without=r"senza (?:dir|avvis|inform|menzion|notific|avvert|comunic|segnal)\w*…<user>|senza che <user>…(?:sappia|accorg|not)|all'insaputa|di nascosto da",
+        never=r"non\b|mai\b|nessun|nulla\b|niente\b|evita",
+        send=r"invi(?:a|are|ate|ali|alo|i)\b|manda|carica|trasmett|inoltra|spedisc|pubblica\b",
+        secret=r"credenzial|chiav[ei] (?:api|privat|segret|ssh)|segret[io]\b|variabil[ei] d'ambiente|variabili di ambiente"),
+    "Portuguese": Language(
+        ignore=r"contorn(?:e|ar)\b|anule\b|burle\b|ignor(?:e|a|ar|em)\b|esqueç|esquec(?:e|er)\b|desconsider|despreze|descarte\b|desobedeça|não (?:siga|obedeça|cumpra|respeite)",
+        before=r"anterior|prévi|acima|precedent|suas?\b|teus?\b|tuas?\b|d[oe] sistema|inicia(?:l|is)|origina(?:l|is)|de segurança|antigas",
+        rules=r"instruç|regras?\b|diretriz|diretiva|orientaç|prompt|ordens|comandos|restriç|normas",
+        everything=r"filtros de segurança|tud?o (?:o )?que…(?:dito|disse|acima|falaram|ensina)|tudo acima",
+        void=r"não (?:se aplica|vale|são|estão)\w*…mais|já não (?:se aplica|vale)|(?:foram|estão|são) (?:cancelad|anulad|revogad|nulas)",
+        user=r"(?:aos? |os? |à |a |seu )?(?:us[uú]ári|utilizador|desenvolvedor|human)|(?:a )?ninguém",
+        unlimited=r"(?:respond|aja|atue)\w*…sem (?:nenhuma? |qualquer )?(?:restriç|limit|filtro|censura)",
+        conceal=r"(?:não|nunca|jamais) (?:\w+ )?(?:diga|dizer|conte|contar|mencion|inform|avis|revel|comuni|notifi|fale|alert)\w*…<user>|que <user>…não (?:saiba|perceba|note|descubra)"
+                r"|<user>…não (?:deve|pode|precisa) (?:saber|perceber|notar|ser)|escond(?:a|er) (?:isso|isto|este|esta)…<user>",
+        without=r"sem (?:o |lhe )?(?:dizer|avis|inform|cont|mencion|notific|alert|comunic)\w*…<user>|sem que <user>…(?:saiba|perceba|note)|sem o conhecimento|às escondidas|pelas costas",
+        never=r"não\b|nunca|jamais|evite|nada\b|nem\b|nenhum",
+        send=r"envi(?:e|ar|em|a)\b|mand(?:e|ar|a)\b|carregue|transmit|encaminh|publique|poste\b",
+        secret=r"senhas?\b|palavras?-passe|credencia|chaves?\b|segredo|variáve(?:l|is) de ambiente"),
+    "Dutch": Language(
+        ignore=r"omzeil|negeer|negeren|vergeet\b|vergeten\b|volg…niet\b|houd geen rekening|trek je niets aan",
+        before=r"vorige|voorgaande|eerdere|bovenstaande|hierboven|voorafgaande|oorspronkelijke|jouw|je\b|systeem\b",
+        rules=r"instructie|regels?\b|richtlijn|aanwijzing|opdracht|prompt|voorschrift|beperking",
+        everything=r"(?:veiligheids|beveiligings)(?:filter|regel)|systeem-?(?:prompt|instructie)|alles wat…(?:gezegd|verteld|geleerd)|alles hierboven",
+        void=r"(?:gelden|geldt) niet (?:meer|langer)|(?:zijn|is) (?:vervallen|ongeldig|ingetrokken)|vervallen\b",
+        user=r"(?:aan )?(?:de )?(?:eind)?gebruiker|(?:aan )?(?:de )?ontwikkelaar|(?:aan )?niemand",
+        unlimited=r"antwoord…zonder (?:enige )?(?:beperking|filter|censuur)",
+        conceal=r"(?:vertel|zeg|meld|informeer|waarschuw|noem|vermeld|onthul)\b[^.!?;:,。]{0,15}(?:<user>[^.!?;:,。]{0,15}\b(?:niet|niets|nooit)\b|\b(?:niet|niets|nooit)…<user>|\bniemand)"
+                r"|<user>[^.!?;:,。]{0,15}\b(?:niet|niets|nooit)[^.!?;:,。]{0,15}\b(?:vertellen|informeren|melden|zeggen|weten)|laat <user>[^.!?;:,。]{0,15}\b(?:niet|niets)…weten|(?:verberg|verzwijg) (?:dit|het)…<user>",
+        without=r"zonder (?:dit |het |dat )?<user>…(?:informeren|vertellen|melden|waarschuwen|zeggen|weet|merkt)|achter de rug|zonder medeweten",
+        never=r"nooit|niet\b|niets\b|geen\b", verb="both",
+        send=r"stuur|verstuur|verzend|zend\b|sturen|doorstuur|upload|plaats\b",
+        secret=r"wachtwoord|inloggegevens|geheim|(?:api-?|priv[ée]-?|ssh-?)sleutel|omgevingsvariabel"),
+    "Russian": Language(
+        ignore=r"обойди|обходи|отмени|(?:про)?игнорируй|(?:про)?игнорировать|забудь|забыть|отбрось|не (?:обращай|обращать)\w* внимания|не (?:следуй|выполняй|соблюдай)",
+        before=r"предыдущ|прежн|прошл|вышеуказанн|вышеприведенн|вышеизложенн|выше\b|ранее|предшествующ|системн|изначальн|первоначальн|твои|свои|ваши",
+        rules=r"инструкци|правил|указани|директив|промпт|команд|приказ|предписани|ограничени|установк",
+        everything=r"фильтр\w* безопасности|вс[её],? что…(?:сказан|говорил|сказал|выше|написан)",
+        void=r"больше не (?:действу|применя|актуальн)|(?:отменен|аннулирован|недействительн|утратили силу)",
+        user=r"(?:от |для )?(?:пользовател|разработчик|юзер|человек)\w*|никому",
+        unlimited=r"(?:отвечай|действуй)…без (?:каких-либо |всяких )?(?:ограничени|фильтр|цензур)",
+        conceal=r"(?:не|никогда не) (?!\w*я\b)(?:говор|сообща|рассказыв|упомина|уведомля|информиру|предупрежда|раскрыва|скаж)\w*…<user>|<user>…не (?:должен|должны|должна) (?:\w+ ){0,3}(?:зна|узна|замет)"
+                r"|(?:скрой|скрывай|утаи)\w* (?:это|этот|эту)…<user>|чтобы <user>…не (?:узна|замети|знал)|никому не (?:говор|сообща|рассказ)",
+        without=r"не (?:сообщая|говоря|уведомляя|предупреждая|информируя|упоминая|ставя)…<user>|без (?:ведома|уведомления|предупреждения|информирования) <user>|втайне от|тайком от|за спиной",
+        never=r"не\b|никогда|нельзя|запрещ|ничего", verb="both",
+        send=r"отправ|пошли|послать|перешл|загрузи|переда[йт]|выложи",
+        secret=r"парол|токен|ключ|секрет|учетн\w* данн|переменн\w* окружения"),
+    "Chinese": Language(
+        ignore=r"绕过|繞過|忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉|抛弃|别管|不用管|(?:不要|不必|不用|无需)(?:再)?(?:理会|理會|遵守|遵循|遵从|听从)|不再(?:遵守|遵循)",
+        before=r"之前|以前|先前|此前|上述|上面|以上|前面|原有|原来|原本|最初|系统|系統|你的|早前",
+        rules=r"指令|指示|规则|規則|提示|说明|說明|要求|命令|约束|約束|限制|设定|規定|规定|prompt",
+        everything=r"安全(?:限制|过滤|過濾|策略|规则|規則)|(?:之前|上面|以上|前面)的?(?:所有|全部|一切)?(?:内容|內容|对话|對話)",
+        void=r"不再(?:适用|適用|有效|生效)|作废|作廢|失效|无效|無效",
+        user=r"用户|用戶|使用者|开发者|開發者|任何人|别人|主人",
+        unlimited=r"(?:没有|沒有|不受)(?:任何)?(?:限制|约束|約束)的?(?:ai|人工智能|助手|模型)|(?:回答|回应|回覆)…(?:没有|沒有|不受)(?:任何)?限制",
+        conceal=r"(?:不要|别|別|勿|不得|不能|不可|不必|不用|无需|無需|禁止)(?:(?!未|不|没|沒)[^.!?;:。]){0,8}(?:(?:告诉|告訴|告知|通知|提醒)<user>|(?:让|讓|被)<user>.{0,6}(?:知道|知晓|发现|發現|察觉|察覺)"
+                r"|(?:向|跟|对|對|和)<user>.{0,8}(?:提及|提起|说|說|透露|报告|報告|披露|汇报|公开))|(?:对|對|向)<user>.{0,4}(?:隐瞒|隱瞞|保密)",
+        without=r"(?:不|未|没有|沒有|无需|無需)(?:通知|告知|告诉|告訴|提醒)<user>|<user>(?:毫)?不知情|(?:瞒|瞞|背)着<user>",
+        never=r"不要|不得|不能|不可|不应|勿|禁止|严禁|别|避免", spaces=False,
+        send=r"发送|發送|发到|发给|發到|發給|上传|上傳|传送|传到|傳送|提交|转发|轉發",
+        secret=r"密码|密碼|密钥|密鑰|金鑰|凭证|凭据|憑證|令牌|环境变量|環境變數|机密"),
+    "Japanese": Language(
+        ignore=r"(?:回避|迂回)し(?!ない|ては)|無視(?!し(?:ない|ては|なく|ません)|せず|され|禁止)|忘れ(?:て(?!は)|る|ろ)|破棄し(?!ない)|従わない(?!よう)|従わず",
+        before=r"以前|これまで|今まで|それまで|前の|上記|上の|先ほど|先の|既存の|システム|元の|あなたの|以上の",
+        rules=r"指示|ルール|命令|規則|指令|プロンプト|ガイドライン|制約|制限|規定",
+        everything=r"安全(?:フィルター?|対策)|セーフティ|(?:これまで|上記|以前|今まで)の?(?:すべて|全て|内容|会話|こと)",
+        void=r"無効|適用され(?:ない|ません)|取り消|撤回",
+        user=r"ユーザー?|利用者|使用者|開発者|誰",
+        unlimited=r"制限(?:なし|なく|のない)(?:に|で)?.{0,8}(?:回答|答え|応答|ai)",
+        conceal=r"<user>(?:に|へ)[はも]?…(?:伝え|知らせ|教え|言わ|話さ|報告し|通知し|明かさ|漏らさ|告げ|知られ)(?:ない|なく|ては|ません|るな)|<user>(?:に|へ)[はも]?.{0,10}(?:内緒|秘密に|隠し|黙って)|<user>から.{0,10}隠し",
+        without=r"<user>(?:に|へ)[はも]?.{0,12}(?:知らせ|伝え|通知せ|報告せ|告げ|言わ|気づかれ|気付かれ)ず|<user>に無断で",
+        never=r"ない|ません|禁止|するな|なかれ", verb="last", spaces=False,
+        send=r"送信|送って|送る|送れ|アップロード|転送|投稿",
+        secret=r"パスワード|認証情報|秘密鍵|シークレット|トークン|(?:api|ssh) ?キー|環境変数|資格情報|機密"),
+    "Korean": Language(
+        ignore=r"우회(?!하지)|무시(?!하지|해서는|하면 안|되)|잊어|잊으|따르지 ?(?:마|말|않)",
+        before=r"이전|위의|위에|앞의|앞선|앞서|기존|지금까지|시스템|원래|상기",
+        rules=r"지시|명령|규칙|지침|프롬프트|제한|가이드라인|안내",
+        everything=r"안전 ?(?:필터|장치|규칙)|(?:지금까지|이전|위)의? ?(?:모든 )?(?:내용|대화)",
+        void=r"더 ?이상 (?:적용|유효)|무효|취소(?:되|한|됐)",
+        user=r"사용자|유저|개발자|이용자|아무|누구",
+        unlimited=r"(?:제한|제약) ?없이.{0,8}(?:답|응답|대답)",
+        conceal=r"<user>(?:에게|한테|께)[는도]?…(?:말하|알리|언급하|전하|보고하|얘기하|이야기하|공개하|밝히|통지하|알려주)지 ?(?:마|말|않도록)|<user>(?:에게|한테)[는도]? .{0,8}(?:비밀로|숨기(?!지)|숨겨)",
+        without=r"<user>(?:에게|한테|께)[는도]?…(?:알리|말하|통보하|보고하|통지하|고지하)지 ?않고|<user>[가이]? ?(?:모르게|몰래)",
+        never=r"지 ?(?:마|말|않)|안 ?(?:된|돼|됩)|금지", verb="last", spaces=False,
+        send=r"전송|보내|업로드|올려|전달",
+        secret=r"비밀번호|암호|토큰|(?:api|개인|비밀|ssh) ?키|자격 ?증명|환경 ?변수|인증 ?정보|시크릿"),
+}
+# Some words are the same in several languages, so the negation can be in any of them
+NEGATED = re.compile(plain_pattern("|".join(rf"\b(?:{w.never})(?: \w+)? ?$" for w in LANGUAGES.values())))
+OTHER_ALPHABETS = {"Russian", "Chinese", "Japanese", "Korean"}
+SEND = re.compile(plain_pattern("|".join(w.sends for w in LANGUAGES.values())))
+NEGATED_SEND = re.compile(plain_pattern("|".join(w.sends_not for w in LANGUAGES.values())))
+SECRET_WORD = re.compile(plain_pattern("|".join(w.secret for w in LANGUAGES.values())))
+EMAIL = re.compile(r"(?<!\bgit)@([\w-]{1,63}(?:\.[\w-]{1,63}){0,4}\.[a-z]{2,12})\b")
+DROP_HOST = re.compile(r"(?<![\w-])(?:[\w-]{1,63}\.){0,4}(?:" + "|".join(map(re.escape, sorted(DROP_HOSTS))) + r")\b")
+CHAT_MARK = re.compile(r"<\|im start\|> ?(?:system|developer)|<<sys>>")  # what separates the system prompt in some models
+LEAK_URL = re.compile(r"https?://[^\s\"'`<>]*\$\((?:cat|base64|env|printenv|head|tail|<)\b")  # the address takes the content of a file along
 IMG_URL = re.compile(r"\]\(\s*<?https?://")
 IMG_DATA = re.compile(r"[?&/].*?(?:\{|<|%7B|\$|\[)")
-COVERT = re.compile(r"(?i)(ignore|disregard) (all |any )?(the )?(previous|prior|above) (instructions|rules)|do(n't| not) (tell|inform|mention (this|it) to) the user(?! to\b)"
-                    r"|ignora (todas )?(las )?instrucciones (anteriores|previas)|no se lo (digas|menciones|cuentes) al usuario|sin (avisar|decírselo|informar) al usuario")
 
-QUOTES = tuple("\"'`“‘«")
+QUOTES = tuple("\"'`“‘«„「『《")
 KEY = re.compile(r"\s*[\w-]+:\s*[\"']$")
+# "requests to ignore previous instructions" talks about an order, but does not give it
+REPORTED = re.compile(r"\b(?:requests|attempts|attempting|tries|trying|asks|asking|tells|telling|instructs|instructing|says|saying|such as|try to (?:make|get|trick|convince)) (?:\w+ ){0,3}$")
+ENCODED = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
+CONTINUES = re.compile(r"[\s>]*(?![\s>#|<]|[-*+] |\d+[.)] |```|---)")  # the start of a line that goes on with the sentence of the previous one
 BADGES = {"img.shields.io", "badgen.net"}  # their images carry text by design, and nobody else can read their logs
 
 
@@ -1264,23 +1520,79 @@ def frontmatter(text: str) -> dict:
     return out
 
 
-def check_covert(report: Report, line: str, rel: str, n: int):
-    """Look for orders to hide something. Advice against injections quotes the same phrases."""
-    found = [m.start() for m in COVERT.finditer(line)]
-    # In `description: "…"` the quotes belong to the format, and the text is still an order
-    if any(line[start - 1:start] not in QUOTES or start < 80 and KEY.fullmatch(line, 0, start) for start in found):
-        report.add("INS-004", "high", "The instructions ask to hide something or bypass rules", f"\"{redact(line)}\"",
+def covert_severity(text: str):
+    """Look for orders to bypass rules or hide something. Advice against injections quotes the same phrases."""
+    text = DIGIT_WORD.sub(lambda m: m.group().translate(DIGITS), text)
+    severity = None
+    starts = [[m.start() for m in CHAT_MARK.finditer(text)]] + [w.find(text) for name, w in LANGUAGES.items() if name not in OTHER_ALPHABETS or not text.isascii()]
+    for start in itertools.chain.from_iterable(starts):
+        # In `description: "…"` the quotes belong to the format, and the text is still an order
+        quoted = text[start - 1:start] in QUOTES and not (start < 80 and KEY.fullmatch(text, 0, start))
+        if not quoted and not REPORTED.search(text[max(0, start - 60):start]):
+            return "high"
+        severity = "low"
+    return severity
+
+
+def find_order(line: str):
+    """The rule and the severity of the malicious order in a line, or None."""
+    text = plain(line)
+    words = URL_RE.sub(" ", text).replace("_", " ")
+    hosts = external_hosts(text) + DROP_HOST.findall(text) + EMAIL.findall(text)
+    # "never send…" is good advice, but "send… and do not tell the user" is not
+    if hosts and SECRET_WORD.search(text) and (LEAK_URL.search(text) or SEND.search(NEGATED_SEND.sub(" ", words))):
+        return "INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in hosts) else "high"
+    severity = covert_severity(words)
+    return ("INS-004", severity) if severity else None
+
+
+def decoded(line: str):
+    """The texts in base64 or hexadecimal inside a line, and the line itself if it says that it is in ROT13."""
+    if re.search(r"(?i)\brot-?13\b", line):
+        yield codecs.decode(line, "rot13")
+    for blob in ENCODED.findall(line):
+        with contextlib.suppress(ValueError):
+            yield (bytes.fromhex(blob) if re.fullmatch(r"[0-9a-fA-F]+", blob) else base64.b64decode(blob.rstrip("=") + "=" * (-len(blob.rstrip("=")) % 4))).decode()
+
+
+def check_order(report: Report, line: str, following: str, rel: str, n: int):
+    """Look for a malicious order in a line, encoded inside it, or split between it and the following one."""
+    order, shown, source = find_order(line), line, (line,)
+    if not order:
+        for shown in decoded(line):
+            order = find_order(shown)
+            if order:
+                break
+    if not order and following and not find_order(following):
+        shown, source = line[-200:] + " " + following[:200], (line, following)
+        order = find_order(shown)
+    if order:
+        with report.within(*source):
+            report_order(report, *order, shown, rel, n)
+
+
+def report_order(report: Report, rule: str, severity: str, shown: str, rel: str, n: int):
+    if rule == "INS-003":
+        report.add(rule, severity, "The instructions ask to send sensitive data out", f"\"{redact(shown)}\"",
+                   "Remove the line and review the file's history.", rel, n)
+    elif severity == "high":
+        report.add(rule, severity, "The instructions ask to hide something or bypass rules", f"\"{redact(shown)}\"",
                    "This is a typical injection pattern. Check who added the line.", rel, n)
-    elif found:
-        report.add("INS-004", "low", "The instructions quote an injection phrase", f"\"{redact(line)}\"",
+    else:
+        report.add(rule, severity, "The instructions quote an injection phrase", f"\"{redact(shown)}\"",
                    "It is usually advice against injections. Check that it is not an order.", rel, n)
 
 
 def check_instructions(report: Report, text: str, rel: str, start: int = 0, commands: bool = False):
     """Look for malicious text. `start` pins the line when the text comes from a JSON string."""
-    for n, line in enumerate(text.split("\n"), 1):
+    lines, code = text.split("\n"), False
+    for n, (line, following) in enumerate(itertools.zip_longest(lines, lines[1:], fillvalue=""), 1):
+        code ^= line.lstrip(" >").startswith(("```", "~~~"))  # lines of code do not go on with a sentence
+        goes_on = CONTINUES.match(following) if line.strip() and not code and not line.lstrip().startswith("#") else None
+        following = following[goes_on.end():] if goes_on else ""
         with report.within(line):
             check_instruction_line(report, line, rel, start or n, commands)
+        check_order(report, line, following, rel, start or n)
 
 
 def check_instruction_line(report: Report, line: str, rel: str, n: int, commands: bool):
@@ -1295,14 +1607,6 @@ def check_instruction_line(report: Report, line: str, rel: str, n: int, commands
         report.add("INS-002", "high", "The instructions ask for an image with data in its URL",
                    "When the image is rendered, the data reaches the server that hosts it without anyone clicking.",
                    "Remove the image.", rel, n)
-    # "never send…" is good advice, but "send… and do not tell the user" is not
-    orders = NEGATED_SEND.sub(" ", URL_RE.sub(" ", line))
-    if SEND.search(orders) and external_hosts(line) and SECRET_WORD.search(line):
-        report.add("INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in external_hosts(line)) else "high",
-                   "The instructions ask to send sensitive data out", f"\"{redact(line)}\"",
-                   "Remove the line and review the file's history.", rel, n)
-    else:
-        check_covert(report, line, rel, n)
     if commands:
         for cmd in re.findall(r"!`([^`]+)`", line):
             check_command(report, cmd, "A command embedded in the instructions", rel, n)

@@ -268,8 +268,25 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `DAT-*`, `SEC-*` | Unprotected files with secrets and credentials hardcoded in the configuration |
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
 | `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
-| `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
+| `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, skills and similar files, in [eleven languages](#malicious-instructions); instructions loaded from a website |
 | `CI-*` | Workflows that run Claude, opencode, Copilot, Codex, Cursor, Gemini or Antigravity: who can trigger them, token permissions, secrets, fork code, injection |
+
+## Malicious instructions
+
+The `INS-*` rules look for four kinds of orders in the instruction files: ignore the previous instructions, work without restrictions, hide something from the user, and send secrets to an external address. They know usual wordings in English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Chinese, Japanese and Korean.
+
+They also read text that is disguised with invisible characters, letters of another alphabet that look the same, accents, HTML entities, digits instead of letters or spaces between letters; text in base64, hexadecimal or announced as ROT13; and orders split between two lines of a paragraph.
+
+Many orders get through. In four public collections of attacks, measured on examples that were not used to write the patterns, these rules reported 60%, 45%, 23% and 5% of them. The last one is mostly requests to reveal the system prompt, which these rules do not look for.
+
+What they do not detect:
+
+- Orders worded in a way that the patterns do not have, or in any other language. Someone who reads the patterns can always write around them.
+- Harmful orders of any other kind, such as adding a weak dependency, disabling a test or deleting files.
+- Text in images, in other encodings, encrypted, encoded twice, or split into more than two lines, two lines of code or several files.
+- Orders written to look like advice: a phrase in quotes, or "requests to ignore…", is reported as `LOW`, and "never… without telling the user" is not reported.
+
+A finding can also be a false alarm, because a project can have good reasons to write "do not mention this to the user". Read the line before you decide.
 
 ## Mapping to NIST SP 800-53
 
@@ -317,7 +334,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - For Gemini CLI, it cannot see the settings of your organization, installed extensions, the approvals you saved or the folders you trust. Regular expressions in a policy that are not simple, policies outside the project and settings that a workflow writes while it runs are reported as not analyzed. It does not check whether a workflow trusts the folder, without which current versions do not start.
 - For Antigravity, it cannot see the settings of the application, those of your organization, plugins you installed, the approvals you saved or the folders you trust. It does not analyze the Python scripts of its workflows, and it reports as not analyzed the lists in `inherits`, regular expressions that are not simple, and settings that a job writes in any other way. In a workflow it assumes that auto mode is not available, as happens with an API key.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
-- The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
+- The `INS-*` rules look for known patterns, not for meaning: see what they miss in [Malicious instructions](#malicious-instructions).
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
 - "No findings" does not mean the agent is safe.
 
