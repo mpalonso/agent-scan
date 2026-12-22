@@ -200,7 +200,10 @@ class Masks(Base):
             Path(cover).read_text()
         self.assertEqual(g.mask(str(secret)), cover)
         os.replace(cover, secret)
-        done = subprocess.run([*git, "status", "--short"], cwd=self.dir, env={**self.env, **g.git_settings()}, capture_output=True, text=True)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GIT_CONFIG_COUNT", None)  # self.env does not have the settings that it counts
+            settings = g.git_settings()
+        done = subprocess.run([*git, "status", "--short"], cwd=self.dir, env={**self.env, **settings}, capture_output=True, text=True)
         self.assertEqual((done.stdout, done.stderr), ("", ""))
 
     def test_git_settings_of_the_user_stay(self):
