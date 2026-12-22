@@ -1208,6 +1208,21 @@ class Hostile(Base):
                 self.assertIn("PER-005", self.rules(self.run_step(run)))
 
     @needs_yaml
+    def test_operators_stuck_to_an_option(self):
+        for call in ("copilot -p a --yolo", "copilot --yolo", "codex exec a --yolo", "claude -p a --dangerously-skip-permissions",
+                     "claude --dangerously-skip-permissions"):
+            for run in ("%s; echo", "%s;echo", "%s&& echo", "%s|tee log", "%s>log", "%s 2>&1", "%s&", "(%s)", "x=$(%s)", 'x="$(%s)"', "x=`%s`"):
+                with self.subTest(run % call):
+                    self.assertIn("PER-005", self.rules(self.run_step(run % call)))
+        for run in ("codex exec a 2>&1 --yolo", "codex exec a &>log --yolo", "copilot -p 'a; b' --yolo", 'copilot -p "$(cat a)" --yolo'):
+            with self.subTest(run):
+                self.assertIn("PER-005", self.rules(self.run_step(run)))
+        for run in ("copilot -p 'a --yolo; b'", "codex exec a; echo --yolo", "claude -p 'use --dangerously-skip-permissions; b'"):
+            with self.subTest(run):
+                self.assertNotIn("PER-005", self.rules(self.run_step(run)))
+        self.assertIn("PER-001", self.rules(self.run_step("copilot -p a --allow-tool='shell(curl:*)';echo")))
+
+    @needs_yaml
     def test_too_many_nested_calls(self):
         self.patch(MAX_CALL_TEXT=10_000)
         r = self.run_step("copilot -p '" + "copilot " * 1000 + "'")

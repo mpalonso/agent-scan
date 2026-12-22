@@ -2944,13 +2944,14 @@ def scan_codex(report: Report, folder: Path, sensitive: list, user: Path | None)
 OC_ACTION = re.compile(r"^(?:anomalyco|sst)/opencode/(github)([^@]*)@(.+)$")
 OC_CALL = re.compile(r"(?:^|[\s;&|(`])(?:opencode|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*(?:opencode-ai|@opencode/cli)(?:@\S+)?)\s+(run\b[^\n]*)")
 CP_CALL = re.compile(r"(?:^|[\s;&|(`])(?:copilot|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@github/copilot(?:@\S+)?)(?=\s)", re.M)
-CP_HEADLESS = re.compile(r"(?:^|\s)(-p|--prompt|--yolo|--autopilot|--allow-(?:all(?:-tools|-urls|-paths)?|tool|url))(?=[\s=]|$)")
+CP_HEADLESS = re.compile(r"(?:^|\s)(-p|--prompt|--yolo|--autopilot|--allow-(?:all(?:-tools|-urls|-paths)?|tool|url))(?=[\s=;&|<>()`\"']|$)")
 CX_ACTION = re.compile(r"^openai/codex-action()(/[^@]*)?@(.+)$")
 CX_CALL = re.compile(r"(?:^|[\s;&|(`])(?:codex|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@openai/codex(?:@\S+)?)(?=\s)", re.M)
-CX_HEADLESS = re.compile(r"^(?:\s+-\S+(?:\s+(?:'[^']*'|\"[^\"]*\"|[^\s'\"-]\S*))?)*\s+(?:exec|e|review)(?=\s|$)")
+CX_HEADLESS = re.compile(r"^(?:\s+-\S+(?:\s+(?:'[^']*'|\"[^\"]*\"|[^\s'\"-]\S*))?)*\s+(?:exec|e|review)(?=[\s;&|<>()`\"']|$)")
 AI_ACTION = re.compile(r"^anthropics/claude-code(-base)?-action(/[^@]*)?@(.+)$")
 CLI_CALL = re.compile(r"(?:^|[\s;&|(`])(?:claude|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@anthropic-ai/claude-code(?:@\S+)?)\s+([^\n]*)")
-HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=\s|=|$)")
+HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=[\s=;&|<>()`\"']|$)")
+SHELL_STOP = re.compile(r"[;|]|&(?!>)")  # start of the operators that end a command
 THIRD_PARTY_EVENTS = {"issues", "issue_comment", "pull_request", "pull_request_target", "pull_request_review",
                       "pull_request_review_comment", "discussion", "discussion_comment", "workflow_run", "fork", "watch"}
 SECRET_CONTEXT = {"issues", "issue_comment", "pull_request_target", "workflow_run", "discussion", "discussion_comment"}
@@ -2960,17 +2961,34 @@ MODEL_KEYS = re.compile(r"(?i)^(ANTHROPIC|CLAUDE|OPENAI|OPENCODE|OPENROUTER|GEMI
 INJECT = re.compile(r"\$\{\{[^}]*github\.(event\.(issue|comment|pull_request|review|discussion|workflow_run)[\w.]*\.(title|body|ref|head_branch|label|message)|head_ref)\b[^}]*\}\}")
 
 
-def cli_options(text: str):
-    """Yield (option, values) for each long option in a command line."""
+def shell_words(text: str, comments: bool = False) -> list:
+    """Words of a command line. Operators are words too, even without spaces around them, as in `--yolo;`."""
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>")
+    lexer.whitespace_split = True
+    lexer.commenters = "#" if comments else ""
+    try:
+        words = list(lexer)
+    except ValueError:  # a quote is left open, for example because the call is inside "$( )"
+        words = [w.strip("\"'") for w in re.findall(r"[;&|<>]+|[^\s;&|<>]+", text)]
+    # The end of `$( )` or of a pair of backquotes can also be stuck to the last word
+    for i, word in enumerate(words):
+        while word.endswith(("`", ")")) and (word[-1] == "`" or word.count(")") > word.count("(")):
+            word = word[:-1].rstrip("\"'")
+        words[i] = word
+    return words
+
+
+def cli_options(text: str, shell: bool = True):
+    """Yield (option, values) for each long option in a command line. `shell` says whether a shell reads it first."""
     text = re.sub(r"\\\n", " ", text)
     text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
     try:
-        words = shlex.split(text)
+        words = shell_words(text) if shell else shlex.split(text)
     except ValueError:
         words = text.split()
     option, values = None, []
     for word in words + ["--"]:  # one more, to deliver the last option
-        if word.startswith("--") or word in ("|", "&&", ";", ">", ">>", "||"):
+        if word.startswith("--") or SHELL_STOP.match(word) and not word.strip(";&|<>") or word in (">", ">>"):
             if option:
                 yield option, values
             option = None
@@ -2981,10 +2999,10 @@ def cli_options(text: str):
             values.append(word)
 
 
-def parse_cli(text: str):
+def parse_cli(text: str, shell: bool = True):
     """Extract allow, deny, mode and settings from claude arguments."""
     allow, deny, mode, settings, extra_mcp = [], [], None, None, False
-    for option, values in cli_options(text):
+    for option, values in cli_options(text, shell):
         first = values[0] if values else None
         if option in ("--allowedTools", "--allowed-tools"):
             allow += split_rules(values)
@@ -3126,7 +3144,7 @@ def scan_ai_step(step: AiStep):
 def claude_step_policy(step: AiStep, agent: Agent):
     """Build the policy from the arguments and inputs of the step. Return (policy, MCP servers)."""
     report, rel, text, inputs = step.report, step.file, step.text, step.inputs
-    allow, deny, mode, settings, extra_mcp = parse_cli(inputs.get("claude_args", "") if step.uses else "\n".join(step.calls))
+    allow, deny, mode, settings, extra_mcp = parse_cli(inputs.get("claude_args", "") if step.uses else "\n".join(step.calls), shell=not step.uses)
     if step.uses:  # inputs from older versions of the action
         allow += split_rules(inputs.get("allowed_tools"))
         deny += split_rules(inputs.get("disallowed_tools"))
@@ -3318,11 +3336,11 @@ def cx_words(step: AiStep) -> list:
         try:
             if step.uses and text.lstrip().startswith("["):
                 return [str(w) for w in as_list(json.loads(text))]
-            words = shlex.split(text, comments=not step.uses)
+            words = shlex.split(text) if step.uses else shell_words(text, comments=True)
         except ValueError:
             words = text.split()
         # The rest of the line belongs to another command, or is the prompt
-        out += words[:next((i for i, w in enumerate(words) if w in ("|", "||", "&&", ";", "--")), len(words))]
+        out += words[:next((i for i, w in enumerate(words) if w == "--" or SHELL_STOP.match(w) and not w.strip(";&|<>")), len(words))]
     return out
 
 
