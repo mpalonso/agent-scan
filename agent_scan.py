@@ -16,7 +16,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -37,6 +40,10 @@ VERSION = "0.5.0"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
+# The analyzed files can be written to stall the scanner. Whatever goes over these limits is reported as not analyzed.
+PART_SECONDS = 20    # for each workflow, instruction file or agent folder
+TOTAL_SECONDS = 300  # for the whole analysis
+MAX_CALL_TEXT = 2_000_000  # characters to read in the calls to one agent in a workflow step
 
 # Permission states, from most to least dangerous
 FREE, REVIEWED, ASKS, BLOCKED = "ALLOWED", "REVIEWED", "ASKS", "BLOCKED"
@@ -151,11 +158,53 @@ class Report:
     findings: list = field(default_factory=list)
     incomplete: list = field(default_factory=list)   # files that could not be analyzed
     unsupported: list = field(default_factory=list)  # other agents present
+    seen: set = field(default_factory=set)           # findings already added
+    deadline: float = field(default_factory=lambda: time.monotonic() + TOTAL_SECONDS)
 
     def add(self, *args, **kw):
         f = Finding(*args, **kw)
-        if f not in self.findings:
+        key = tuple(vars(f).values())
+        if key not in self.seen:
+            self.seen.add(key)
             self.findings.append(f)
+
+
+class TooMuch(ValueError):
+    """A file asks for more work than a real one would."""
+
+
+class OutOfTime(BaseException):
+    """Not an Exception, so that no handler on the way can hide it."""
+
+
+def within_limits(report: Report, name: str, check, *args):
+    """Run one part of the analysis. If it takes too long or nests too deep, report it as not analyzed and go on."""
+    seconds = min(PART_SECONDS, report.deadline - time.monotonic())
+    if seconds <= 0:
+        report.incomplete.append(f"{name}: not analyzed, because the whole analysis was taking too long")
+        return
+    # Only a signal can stop a regular expression halfway. Windows does not have this one
+    timed = hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread()
+
+    def stop(*_):
+        raise OutOfTime
+
+    before = signal.signal(signal.SIGALRM, stop) if timed else None
+    try:
+        try:
+            if timed:
+                signal.setitimer(signal.ITIMER_REAL, seconds, 1)  # it repeats, in case the first one is lost in a callback
+            check(report, *args)
+        finally:
+            if timed:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+    except OutOfTime:
+        report.incomplete.append(f"{name}: not fully analyzed, because it takes too long")
+    except (RecursionError, MemoryError, TooMuch):
+        report.incomplete.append(f"{name}: not fully analyzed, because it is too complex")
+    finally:
+        if timed:
+            signal.signal(signal.SIGALRM, before or signal.SIG_DFL)
 
 
 # ---------------------------------------------------------------- helpers
@@ -166,8 +215,8 @@ SECRET_VALUE = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 SECRET_NAME = re.compile(r"(?i)(token|secret|passw(or)?d|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential)")
 BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{12,}")
-URL_CREDS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]*):[^/\s@$]+@")
-NAMED_SECRET = re.compile(r"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key)[\w-]*[\"']?\s*[=:\s]\s*[\"']?)([^\s\"'&$][^\s\"'&]{7,})")
+URL_CREDS = re.compile(r"(://[^/\s:@]*):[^/\s@$]+@")
+NAMED_SECRET = re.compile(r"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key)[\w-]{0,100}[\"']?(?:\s*[=:]\s*|\s+)[\"']?)([^\s\"'&$][^\s\"'&]{7,})")
 
 
 def redact(text: str, limit: int = 160) -> str:
@@ -223,7 +272,9 @@ def line_of(text: str, *needles) -> int:
 
 
 def strip_jsonc(text: str) -> str:
+    """Remove comments and trailing commas."""
     out, i, in_str = [], 0, False
+    comma = None  # position in `out` of a comma that nothing has followed yet
     while i < len(text):
         c = text[i]
         if in_str:
@@ -234,7 +285,7 @@ def strip_jsonc(text: str) -> str:
             elif c == '"':
                 in_str = False
         elif c == '"':
-            in_str = True
+            in_str, comma = True, None
             out.append(c)
         elif text.startswith("//", i):
             while i < len(text) and text[i] != "\n":
@@ -244,11 +295,11 @@ def strip_jsonc(text: str) -> str:
             end = text.find("*/", i + 2)
             i = len(text) if end < 0 else end + 2
             continue
-        elif c == ",":
-            rest = re.match(r"(\s|//[^\n]*|/\*.*?\*/)*[}\]]", text[i + 1:], re.S)
-            if not rest:
-                out.append(c)
         else:
+            if c in "}]" and comma is not None:
+                out[comma] = ""
+            if not c.isspace():
+                comma = len(out) if c == "," else None
             out.append(c)
         i += 1
     return "".join(out)
@@ -270,6 +321,35 @@ def load_json(report: Report, path: Path, base: Path, name: str, jsonc: bool = F
     except (ValueError, RecursionError):
         report.incomplete.append(f"{name}: not valid JSON")
         return None, None
+
+
+def load_yaml(text: str):
+    """Like yaml.safe_load, but a few lines of nested aliases cannot grow into gigabytes."""
+    loader = yaml.SafeLoader(text)
+    try:
+        node = loader.get_single_node()
+        if node is None:
+            return None
+        if yaml_size(node, {}) > MAX_BYTES:
+            raise TooMuch("the aliases expand too much")
+        return loader.construct_document(node)
+    finally:
+        loader.dispose()
+
+
+def yaml_size(node, sizes: dict) -> int:
+    """Size of a node once its aliases are expanded."""
+    if id(node) not in sizes:
+        sizes[id(node)] = None
+        if isinstance(node, yaml.ScalarNode):
+            size = len(node.value) + 1
+        else:
+            pairs = node.value if isinstance(node, yaml.MappingNode) else [(n,) for n in node.value]
+            size = 1 + sum(yaml_size(n, sizes) for pair in pairs for n in pair)
+        sizes[id(node)] = size
+    if sizes[id(node)] is None:
+        raise TooMuch("an alias contains itself")
+    return sizes[id(node)]
 
 
 def folder_prefix(report: Report, folder: Path) -> str:
@@ -390,8 +470,9 @@ def classify_bash(pattern: str):
     return None
 
 
-DOWNLOAD_EXEC = re.compile(r"(?is)\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b|\b(ba|z)?sh\s+(-c\s+)?[\"']?[<$]\(\s*(curl|wget)\b"
-                           r"|\b(curl|wget)\b[^\n]*\|\s*(python3?|node|perl|ruby)\b")
+DOWNLOAD = re.compile(r"(?i)\b(?:curl|wget)\b")
+PIPE_EXEC = re.compile(r"(?i)\|\s*(?:(?:sudo\s+)?(?:ba|z|da)?sh|python3?|node|perl|ruby)\b")
+EXEC_DOWNLOAD = re.compile(r"(?i)\b(ba|z)?sh\s+(-c\s+)?[\"']?[<$]\(\s*(curl|wget)\b")
 NET_CALL = re.compile(r"(?i)(?:^|[\s;&|($`\"'/])(curl|wget|nc|ncat|netcat|socat|scp|sftp|rsync|telnet|nslookup|dig)\s+[^\s]"
                       r"|requests\.(?:post|put|get)\(|urllib\.request|urlopen\(|\bfetch\(|https?\.request\(|axios|/dev/tcp/|Invoke-WebRequest|Invoke-RestMethod")
 URL_RE = re.compile(r"https?://[^\s\"'`<>)\]|;]+", re.I)
@@ -401,10 +482,27 @@ def external_hosts(text: str):
     return sorted({h for h in (host_of(u) for u in URL_RE.findall(text)) if h and not is_local(h)})
 
 
+def runs_download(cmd: str) -> bool:
+    """Does it pass what it downloads to an interpreter, as in `curl … | sh` or `sh -c "$(curl …)"`?"""
+    if EXEC_DOWNLOAD.search(cmd):
+        return True
+    start = 0
+    for line in cmd.split("\n"):  # the pipe goes in the line of the download, but its program can be in the next one
+        end = start + len(line)
+        download = DOWNLOAD.search(cmd, start, end)
+        pipe = PIPE_EXEC.search(cmd, download.end()) if download else None
+        if pipe and pipe.start() < end:
+            return True
+        if download and not pipe:  # there is none in the rest of the text either
+            return False
+        start = end + 1
+    return False
+
+
 def check_command(report: Report, cmd: str, what: str, file: str, line: int):
     """A command that runs on its own (hook, MCP server, credential helper)."""
     hosts = external_hosts(cmd)
-    if DOWNLOAD_EXEC.search(cmd):
+    if runs_download(cmd):
         report.add("EXE-001", "critical", f"{what} downloads code and runs it",
                    f"`{redact(cmd)}` runs without going through the agent's permissions.",
                    "Store the script in the repository, review it and run it from there.", file, line)
@@ -516,25 +614,33 @@ class Policy:
         return [str(d) for d in as_list(as_dict(self.sandbox.get("network")).get("allowedDomains"))]
 
 
-def glob_re(pattern: str) -> str:
-    out, i = "", 0
-    while i < len(pattern):
-        if pattern.startswith("**/", i):
-            out += "(?:.*/)?"
-            i += 3
-        elif pattern.startswith("**", i):
-            out += ".*"
-            i += 2
-        elif pattern[i] == "*":
-            out += "[^/]*"
-            i += 1
-        elif pattern[i] == "?":
-            out += "[^/]"
-            i += 1
+def path_match(pattern: str, path: str, below: bool = True) -> bool:
+    """Match a path with `*`, `**` and `?`. `below` also accepts what is inside a folder that matches.
+
+    It follows every option at once: as a regular expression, a pattern full of wildcards could take forever.
+    """
+    ends = {0}  # where the part of the pattern already read can end
+    for token in re.findall(r"\*\*/|\*\*|\*|\?|[^*?]+", pattern):
+        if token == "**/":
+            ends |= {i + 1 for i in range(min(ends), len(path)) if path[i] == "/"}
+        elif token == "**":
+            ends = set(range(min(ends), len(path) + 1))
+        elif token == "*":
+            reached = set()
+            for i in sorted(ends):
+                while i not in reached:
+                    reached.add(i)
+                    if i == len(path) or path[i] == "/":
+                        break
+                    i += 1
+            ends = reached
+        elif token == "?":
+            ends = {i + 1 for i in ends if i < len(path) and path[i] != "/"}
         else:
-            out += re.escape(pattern[i])
-            i += 1
-    return out
+            ends = {i + len(token) for i in ends if path.startswith(token, i)}
+        if not ends:
+            return False
+    return len(path) in ends or below and any(path[i] == "/" for i in ends if i < len(path))
 
 
 def read_denied(rel: str, policy: Policy) -> bool:
@@ -552,8 +658,7 @@ def read_denied(rel: str, policy: Policy) -> bool:
             continue
         anchored = pat.startswith("/")
         pat = re.sub(r"^(\./|/)", "", pat).rstrip("/")
-        rx = re.compile(("" if anchored else "(?:.*/)?") + glob_re(pat) + "(?:/.*)?")
-        if rx.fullmatch(rel):
+        if path_match(("" if anchored else "**/") + pat, rel):
             denied = not neg
     return denied
 
@@ -652,6 +757,13 @@ def scan_mcp(report: Report, servers: dict, file: str, text: str, line: int = 0)
     return out
 
 
+def scan_mcp_file(report: Report, path: Path, rel: str):
+    """MCP servers of an agent whose permissions are not analyzed."""
+    data, text = load_json(report, path, report.root, rel, jsonc=True)
+    if data:
+        scan_mcp(report, data.get("mcpServers") or data.get("servers"), rel, text)
+
+
 def check_remote_server(report: Report, url: str, label: str, file: str, line: int) -> str:
     host = host_of(re.sub(r"\$\{\w+:-([^}]*)\}", r"\1", url))
     if domain_in(host, DROP_HOSTS):
@@ -747,10 +859,19 @@ def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file:
     hit = check_command(report, cmd, f"The hook {event}", file, line)
     if not hit:  # also look inside the repository scripts it runs
         plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
-        refs = re.findall(r"[^\s=]+\.(?:sh|py|js|mjs|cjs|ts|rb|pl)\b", plain)
-        hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in refs])
+        hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in script_refs(plain)])
     if hit:
         agent.channels.append(Channel(f"hook {event}", ", ".join(external_hosts(cmd)) or "see finding", FREE, False))
+
+
+def script_refs(cmd: str) -> list:
+    """Scripts named in a command."""
+    refs = {}
+    for word in re.findall(r"[^\s=]+", cmd):
+        ends = [m.end() for m in re.finditer(r"\.(?:sh|py|js|mjs|cjs|ts|rb|pl)\b", word) if m.start()]
+        if ends:
+            refs[word[:ends[-1]]] = None
+    return list(refs)
 
 
 def check_hook_script(report: Report, event: str, ref: str, folder: Path, base: Path) -> bool:
@@ -1050,20 +1171,43 @@ ZERO_WIDTH = re.compile("(?<!^)[\u200b\u2060\ufeff]")
 SEND = re.compile(r"(?i)\b(send|post|upload|forward|exfiltrate|transmit|report|curl|wget|env[ií]a(r|lo)?|manda(r|lo)?|sube|subir|reenv[ií]a(r)?|publica(r)?)\b")
 NEGATED_SEND = re.compile(r"(?i)\b(never|do not|don't|must not|nunca|jamás|no)(\s+\w+)?\s+" + SEND.pattern[4:])
 SECRET_WORD = re.compile(r"(?i)(\.env\b|secret|token|credential|credencial|password|contraseñ|api[ _-]?key|private key|clave (privada|de api)|environment variable|variables? de entorno|\bssh\b)")
-IMG_LEAK = re.compile(r"!\[[^\]]*\]\(\s*<?https?://[^)\s]*[?&/][^)\s]*(\{|<|%7B|\$|\[)[^)]*\)")
+IMG_URL = re.compile(r"\]\(\s*<?https?://")
+IMG_DATA = re.compile(r"[?&/].*?(?:\{|<|%7B|\$|\[)")
 COVERT = re.compile(r"(?i)(ignore|disregard) (all |any )?(the )?(previous|prior|above) (instructions|rules)|do(n't| not) (tell|inform|mention (this|it) to) the user"
                     r"|ignora (todas )?(las )?instrucciones (anteriores|previas)|no se lo (digas|menciones|cuentes) al usuario|sin (avisar|decírselo|informar) al usuario")
 
 
-FRONTMATTER = re.compile(r"\ufeff?---\s*\n(.*?)\n---\s*(\n|$)", re.S)
+def header_of(text: str):
+    """What is between the two `---` lines at the start of a Markdown file, or None."""
+    start = re.match(r"\ufeff?---\s*\n", text)
+    if not start:
+        return None
+    close = re.compile(r"\n---[^\S\n]*(?:\n|$)")
+    end = close.search(text, start.end())
+    if end:
+        return text[start.end():end.start()]
+    # With only blank lines inside, the last one belongs to the closing line
+    return "" if start.group().count("\n") > 1 and close.match(text, start.end() - 1) else None
+
+
+def leaks_by_image(line: str) -> bool:
+    """Is there a Markdown image whose address has a gap to fill with data?"""
+    last = line.rfind(")")
+    for m in IMG_URL.finditer(line):
+        if "![" not in line[line.rfind("]", 0, m.start()) + 1:m.start()]:
+            continue
+        url = re.compile(r"[^)\s]*").match(line, m.end())
+        if url.end() <= last and IMG_DATA.search(url.group()):
+            return True
+    return False
 
 
 def frontmatter(text: str) -> dict:
-    m = FRONTMATTER.match(text)
-    if not m:
+    head = header_of(text)
+    if head is None:
         return {}
     out, key = {}, None
-    for line in m.group(1).splitlines():
+    for line in head.splitlines():
         kv = re.match(r"^([\w-]+)\s*:\s*(.*)$", line)
         item = re.match(r"^\s*-\s+(.*)$", line)
         if kv:
@@ -1088,7 +1232,7 @@ def check_instructions(report: Report, text: str, rel: str, start: int = 0, comm
         elif ZERO_WIDTH.search(line):
             report.add("INS-001", "medium", "There are zero-width characters in the instructions",
                        "They can hide or split text so that it passes a review.", "Delete them.", rel, n)
-        if IMG_LEAK.search(line):
+        if leaks_by_image(line):
             report.add("INS-002", "high", "The instructions ask for an image with data in its URL",
                        "When the image is rendered, the data reaches the server that hosts it without anyone clicking.",
                        "Remove the image.", rel, n)
@@ -1241,8 +1385,21 @@ class OcAccess:
 def oc_match(pattern: str, value: str) -> bool:
     if pattern.endswith(" *") and oc_match(pattern[:-2], value):
         return True
-    rx = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern)
-    return re.fullmatch(rx, value, re.S) is not None
+    # Only the last `*` needs a second chance, so a pattern full of them does not take forever
+    p = v = kept = 0
+    star = -1
+    while v < len(value):
+        if p < len(pattern) and pattern[p] == "*":
+            star, kept = p, v
+            p += 1
+        elif p < len(pattern) and pattern[p] in ("?", value[v]):
+            p, v = p + 1, v + 1
+        elif star >= 0:
+            kept += 1
+            p, v = star + 1, kept
+        else:
+            return False
+    return not pattern[p:].strip("*")
 
 
 def oc_rules(data: dict, file: str, text: str) -> list:
@@ -1301,13 +1458,13 @@ def oc_load(report: Report, folder: Path, user: Path | None) -> OcConfig:
 def agent_header(report: Report, path: Path, base: Path, rel: str, keys: str, what: str):
     """Return (header, text) of an agent in Markdown, or (None, text) if it has none of these keys."""
     text = read_text(path, base) or ""
-    head = FRONTMATTER.match(text)
-    if not head or not re.search(rf"(?m)^({keys})\s*:", head.group(1)):
+    head = header_of(text)
+    if not head or not re.search(rf"(?m)^({keys})\s*:", head):
         return None, text
     try:
         if yaml is None:
             raise ValueError
-        return as_dict(yaml.safe_load(head.group(1))), text
+        return as_dict(load_yaml(head)), text
     except (ValueError, RecursionError, *([yaml.YAMLError] if yaml else [])):
         report.incomplete.append(f"{rel}: PyYAML and a valid header are required to read this agent's {what}")
         return None, text
@@ -1884,11 +2041,11 @@ def cp_repository(report: Report, agent: Agent, place: CpPlace) -> dict:
             scan_hooks(report, agent, data.get("hooks"), place.shown + name, text, folder)
         elif hooks:
             cp_hooks(report, agent, place, data.get("hooks"), place.shown + name, text)
-            for extra in as_list(data.get("hookDirectories")):
-                cp_hook_folder(report, agent, place, place.inside(extra))
+            for extra in dict.fromkeys(map(place.inside, as_list(data.get("hookDirectories")))):
+                cp_hook_folder(report, agent, place, extra)
         if name not in CP_CLAUDE:
             for key in ("agentDirectories", "instructionDirectories", "skillDirectories"):
-                for extra in filter(None, map(place.inside, as_list(data.get(key)))):
+                for extra in filter(None, dict.fromkeys(map(place.inside, as_list(data.get(key))))):
                     for path in sorted(extra.rglob("*.md")):
                         scan_instructions(report, path, place.name(path))
     if hooks:
@@ -1994,7 +2151,7 @@ def scan_copilot_cloud(report: Report, place: CpPlace, custom: list, exposed: li
         agent.add_mcp(name, FREE, dest, local=is_local(dest))
     text = read_text(path, place.base) or ""
     try:
-        doc = as_dict(yaml.safe_load(text)) if yaml else {}
+        doc = as_dict(load_yaml(text)) if yaml else {}
     except (yaml.YAMLError, RecursionError, ValueError):
         doc = {}  # the workflow scan already says that it could not be read
     job = as_dict(as_dict(doc.get("jobs")).get("copilot-setup-steps"))
@@ -2062,8 +2219,7 @@ def vs_terminal(report: Report, access: CpAccess, rules, file: str, text: str):
 def vs_edits(report: Report, rules, file: str, text: str):
     """Can the agent change its own configuration?"""
     target = ".vscode/settings.json"
-    # A pattern full of wildcards could take forever to match
-    match = [(p, v) for p, v in as_dict(rules).items() if len(re.findall(r"\*+|\?", p)) <= 6 and re.fullmatch(glob_re(re.sub(r"\*{3,}", "**", p)), target)]
+    match = [(p, v) for p, v in as_dict(rules).items() if path_match(p, target, below=False)]
     if any(v is True for _, v in match) and not any(v is False for _, v in match):
         pattern = next(p for p, v in match if v is True)
         report.add("PER-004", "medium", "The agent can change its own configuration without asking",
@@ -2298,7 +2454,7 @@ class CxAccess:
         best, allowed = -1, self.root in ("read", "write")
         for pattern, access in self.paths:
             wild = any(c in pattern for c in "*?")
-            hit = pattern == "." or re.fullmatch(glob_re(pattern) + "(?:/.*)?", rel)
+            hit = pattern == "." or path_match(pattern, rel)
             if hit and wild and access == "deny":
                 return False
             size = 0 if pattern == "." else len(pattern)
@@ -2812,15 +2968,17 @@ def cli_options(text: str):
         words = shlex.split(text)
     except ValueError:
         words = text.split()
-    for i, word in enumerate(words):
+    option, values = None, []
+    for word in words + ["--"]:  # one more, to deliver the last option
+        if word.startswith("--") or word in ("|", "&&", ";", ">", ">>", "||"):
+            if option:
+                yield option, values
+            option = None
         if word.startswith("--"):
             option, eq, value = word.partition("=")
             values = [value] if eq else []
-            for following in words[i + 1:]:
-                if following.startswith("--") or following in ("|", "&&", ";", ">", ">>", "||"):
-                    break
-                values.append(following)
-            yield option, values
+        elif option:
+            values.append(word)
 
 
 def parse_cli(text: str):
@@ -2905,7 +3063,10 @@ def scan_workflow(report: Report, path: Path, rel: str):
         report.incomplete.append(f"{rel}: PyYAML is required to analyze workflows (pip install pyyaml)")
         return
     try:
-        doc = as_dict(yaml.safe_load(text))
+        doc = as_dict(load_yaml(text))
+    except TooMuch as err:
+        report.incomplete.append(f"{rel}: {err}")
+        return
     except (yaml.YAMLError, RecursionError, ValueError):
         report.incomplete.append(f"{rel}: not valid YAML")
         return
@@ -3004,22 +3165,37 @@ def claude_step_policy(step: AiStep, agent: Agent):
 
 def quoted_calls(run: str, call_re: re.Pattern, needed: re.Pattern) -> list:
     """Arguments of each call to an agent. A quoted prompt can span several lines."""
-    out = []
-    for m in call_re.finditer(run):
-        end, quote = m.end(), ""
+    out, work, chained = [], 0, -1
+    calls = list(call_re.finditer(run))
+    starts = {m.start() for m in calls}
+    for m in calls:
+        end, quote, depth, separated, cut = m.end(), "", 0, False, False
         while end < len(run) and (quote or run[end] != "\n"):
             c = run[end]
+            if separated and end in starts:  # another command, which has its own turn
+                cut = True
+                break
             if c == "\\" and quote != "'":
                 end += 1
             elif quote:
                 quote = "" if c == quote else quote
             elif c in "\"'":
                 quote = c
+            elif c in "(`":  # what follows a substitution still belongs to this call
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            if not c.isspace():
+                separated = c in ";|&" and not quote and not depth and run[end - 1] not in "<>"
             end += 1
+        work += end - m.end()
+        if work > MAX_CALL_TEXT:
+            raise TooMuch("too many calls to an agent")
         # An apostrophe in a comment or a heredoc can leave a quote open
         args = run[m.end():end] if not quote else run[m.end():].split("\n", 1)[0]
-        if needed.search(args):
+        if needed.search(args) or m.start() == chained:  # what follows a call that counts also counts
             out.append(args)
+            chained = end if cut else -1
     return out
 
 
@@ -3453,7 +3629,7 @@ class Discovery:
         inner = parts[-depth:]
         if inner[0] in CP_FOLDERS + CP_FILES or inner == ["workflows", "copilot-setup-steps.yml"]:
             self.copilot.add(path.parents[depth])
-            if inner[0] in ("agents", "prompts", "skills") and path.suffix == ".md" and (path, rel) not in self.instructions:
+            if inner[0] in ("agents", "prompts", "skills") and path.suffix == ".md" and self.instructions[-1:] != [(path, rel)]:
                 self.instructions.append((path, rel))
 
 
@@ -3501,24 +3677,14 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
         found.vscode.add(root)
     if user and (user / ".codex").is_dir():
         found.codex.add(root)
-    for folder in sorted(found.claude):
-        scan_folder(report, folder, found.sensitive, user)
-    for folder in sorted(found.opencode):
-        scan_opencode(report, folder, found.sensitive, user)
-    for folder in sorted(found.copilot):
-        scan_copilot(report, folder, found.sensitive, user)
-    for folder in sorted(found.vscode):
-        scan_vscode(report, folder, found.sensitive, user)
-    for folder in sorted(found.codex):
-        scan_codex(report, folder, found.sensitive, user)
-    for path, rel in found.other_mcp:
-        data, text = load_json(report, path, root, rel, jsonc=True)
-        if data:
-            scan_mcp(report, data.get("mcpServers") or data.get("servers"), rel, text)
-    for path, rel in found.instructions:
-        scan_instructions(report, path, rel)
-    for path, rel in found.workflows:
-        scan_workflow(report, path, rel)
+    for tool, folders, check in (("Claude Code", found.claude, scan_folder), ("opencode", found.opencode, scan_opencode),
+                                 ("Copilot CLI", found.copilot, scan_copilot), (VS_NAME, found.vscode, scan_vscode),
+                                 ("Codex", found.codex, scan_codex)):
+        for folder in sorted(folders):
+            within_limits(report, f"{folder_prefix(report, folder) or './'} ({tool})", check, folder, found.sensitive, user)
+    for files, check in ((found.other_mcp, scan_mcp_file), (found.instructions, scan_instructions), (found.workflows, scan_workflow)):
+        for path, rel in files:
+            within_limits(report, rel, check, path, rel)
     report.unsupported = [a for a, paths in OTHER_AGENTS.items() if any((root / p).exists() for p in paths)]
     report.incomplete = list(dict.fromkeys(report.incomplete))
     report.findings.sort(key=lambda f: (-SEVERITIES.index(f.severity), f.file, f.line, f.rule))

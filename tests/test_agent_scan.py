@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -1174,6 +1175,103 @@ class Output(Base):
                 self.put(".mcp.json", {"mcpServers": {"a": 1, "b": {"args": 3, "command": []}, "c": {"url": "http://[x"}}})
                 for fmt in ("text", "json", "markdown", "sarif"):
                     self.cli("--format", fmt)
+
+
+class Hostile(Base):
+    """Files written to stall the scanner. Without a fix, each one takes minutes or more; the limit for each part is 20 seconds."""
+
+    def run_step(self, run):
+        self.put(".github/workflows/x.yml", "on: push\npermissions: {}\njobs:\n  j:\n    steps:\n      - run: |\n" +
+                 "".join(f"          {line}\n" for line in run.split("\n")))
+        return self.scan()
+
+    def patch(self, **values):
+        for name, value in values.items():
+            self.addCleanup(setattr, a, name, getattr(a, name))
+            setattr(a, name, value)
+
+    @needs_yaml
+    def test_many_calls_in_one_line(self):
+        for call in ("copilot -p x; ", "codex exec x; ", "claude -p x; ", "opencode run x; "):
+            with self.subTest(call):
+                last = "claude --dangerously-skip-permissions" if "claude" in call else call.split()[0] + (" run" if "run" in call else " exec") + " --auto --yolo"
+                r = self.run_step(call * 5000 + last)
+                self.assertEqual(r.incomplete, [])
+                self.assertIn("PER-005", self.rules(r))
+
+    @needs_yaml
+    def test_every_command_of_a_line_counts(self):
+        for run in ("copilot -p a; copilot -p b --yolo", "copilot -p a && copilot --yolo", "copilot -p a | copilot -p b --yolo",
+                    "copilot -p a --yolo ; copilot -p b", "copilot -p $(date; copilot help) --yolo", "copilot -p `date; copilot help` --yolo",
+                    "copilot -p 'a; copilot b' --yolo", "copilot -p a\\; copilot --yolo", "copilot -p a 2>& copilot --yolo"):
+            with self.subTest(run):
+                self.assertIn("PER-005", self.rules(self.run_step(run)))
+
+    @needs_yaml
+    def test_too_many_nested_calls(self):
+        self.patch(MAX_CALL_TEXT=10_000)
+        r = self.run_step("copilot -p '" + "copilot " * 1000 + "'")
+        self.assertEqual(r.incomplete, [".github/workflows/x.yml: not fully analyzed, because it is too complex"])
+
+    @needs_yaml
+    def test_yaml_aliases(self):
+        head = "on: push\npermissions: {}\njobs:\n  j:\n    steps:\n"
+        self.put(".github/workflows/x.yml", head + "      - &a {run: copilot -p x --yolo}\n      - *a\n")
+        r = self.scan()
+        self.assertEqual((r.incomplete, self.rules(r)["PER-005"]), ([], "high"))
+        bomb = "a0: &a0 [x, x]\n" + "".join(f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 9)}]\n" for i in range(1, 12))
+        merge = "a0: &a0 {x: 1}\n" + "".join(f"a{i}: &a{i} {{<<: [{', '.join([f'*a{i - 1}'] * 9)}]}}\n" for i in range(1, 12))
+        for text in (bomb + head + "      - run: *a11\n# copilot", merge + head + "      - run: copilot -p x", head + "      - &a {run: copilot -p x, env: *a}"):
+            with self.subTest(text[:20]):
+                self.put(".github/workflows/x.yml", text)
+                r = self.scan()
+                self.assertEqual((r.findings, len(r.incomplete)), ([], 1))
+                self.assertEqual(a.verdict(r), "UNDETERMINED")
+
+    def test_text_that_used_to_stall_the_patterns(self):
+        n = 100_000
+        for name, text in (("CLAUDE.md", "send token https://x.example " + "a." * n), ("CLAUDE.md", "send token https://x.example " + "token" * n),
+                           ("CLAUDE.md", "![a](https://" + "/{" * n), (".claude/skills/a/SKILL.md", "---\n" + "\n" * n + "x"),
+                           (".opencode/plugins/a.js", "curl |" * n), ("opencode.json", '{"a": [1,' + "/**/" * n + "2]}"),
+                           ("opencode.json", {"permission": {"bash": {"*c" * 30 + "z": "allow", "*" * 40 + "q": "allow"}}}),
+                           (".claude/settings.json", {"hooks": {"Stop": [{"hooks": [{"command": "a" * n}]}]}}),
+                           (".claude/settings.json", {"permissions": {"deny": ["Read(" + "**/" * 14 + "zz)", "Read(" + "*a" * 14 + "z)"]}})):
+            with self.subTest(name=name, text=str(text)[:60]):
+                self.put("/".join(["a"] * 30) + "/" + "a" * 100 + ".pem", "")
+                self.put(name, text)
+                self.assertEqual(self.scan().incomplete, [])
+                (self.dir / name).unlink()
+
+    def test_patterns_keep_their_meaning(self):
+        for pattern, path, expected in (("**/.env", ".env", True), ("**/.env", "a/b/.env", True), ("**/.env", "a.env", False), ("*.pem", "a/b.pem", False),
+                                        ("a/**", "a/b/c", True), ("a", "a/b", True), ("a", "ab", False), ("a?c", "abc", True), ("a?c", "a/c", False)):
+            self.assertEqual(a.path_match(pattern, path), expected, (pattern, path))
+        self.assertFalse(a.path_match("a", "a/b", below=False))
+        self.assertEqual(json.loads(a.strip_jsonc('{"a": [1, 2, /* , */ // ]\n], "b": ",]",}')), {"a": [1, 2], "b": ",]"})
+        self.assertEqual(a.script_refs("node --x=a/b.js c.sh c.sh d.txt"), ["a/b.js", "c.sh"])
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "this system cannot interrupt a check")
+    def test_a_stuck_part_is_reported_and_the_rest_is_analyzed(self):
+        self.patch(PART_SECONDS=0.2, scan_instructions=lambda *_: re.match(r"(a+)+$", "a" * 60 + "b"))
+        self.put("CLAUDE.md", "x")
+        self.put(".cursor/mcp.json", {"mcpServers": {"a": {"url": "http://x.example"}}})
+        self.settings(permissions={"allow": ["Bash(*)"]})
+        r = self.scan()
+        self.assertEqual(r.incomplete, ["CLAUDE.md: not fully analyzed, because it takes too long"])
+        self.assertEqual(set(self.rules(r)) & {"PER-001", "MCP-002"}, {"PER-001", "MCP-002"})
+        (self.dir / ".claude/settings.json").unlink()
+        self.assertEqual(self.cli("--fail-on", "critical")[0], 3)
+
+    def test_out_of_time_or_too_deep_is_never_clean(self):
+        self.put("CLAUDE.md", "x")
+
+        def deep(*_):
+            raise RecursionError
+        self.patch(scan_instructions=deep)
+        self.assertEqual(self.scan().incomplete, ["CLAUDE.md: not fully analyzed, because it is too complex"])
+        self.patch(TOTAL_SECONDS=0)
+        r = self.scan()
+        self.assertEqual((a.verdict(r), len(r.incomplete)), ("UNDETERMINED", 2))
 
 
 @needs_yaml
