@@ -73,6 +73,20 @@ def is_secret(path: str) -> bool:
     return any(("/" + path + "/").find("/" + place + "/") >= 0 for place in HOME_SECRETS if "/" in place and "*" not in place)
 
 
+def is_public(path: str) -> bool:
+    """Whether the file has the name of a key but only contains certificates or public keys."""
+    if not path.lower().endswith((".pem", ".key")):
+        return False
+    with contextlib.suppress(OSError):
+        if os.path.isfile(path) and os.path.getsize(path) <= 1_000_000:
+            return only_public(Path(path).read_bytes())
+    return False
+
+
+def only_public(content: bytes) -> bool:
+    return b"-----BEGIN " in content and b"PRIVATE KEY" not in content
+
+
 # ---------------------------------------------------------------- configuration and state
 
 def read_json(path: Path, default):
@@ -120,64 +134,499 @@ def is_allowed(command: str) -> bool:
 # ---------------------------------------------------------------- layer 1: read the action
 
 NETWORK = {"curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "sftp", "scp", "rsync", "ssh",
-           "nslookup", "dig", "host", "openssl"}
-ONLY_NAMES = {"echo", "printf", "ls", "stat", "test", "[", "[["}  # they do not read the content of the files they name
-WRITERS = re.compile(r">|\b(tee|sed|perl|cp|mv|rm|ln|dd|install|truncate|python[\d.]*|node|bun|ruby|touch|unlink)\b")
+           "nslookup", "dig", "host", "gh", "glab"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+INTERPRETERS = re.compile(r"(python[\d.]*|node|bun|deno|ruby|perl|php)$")
+WRAPPERS = {"sudo", "doas", "env", "nohup", "nice", "ionice", "timeout", "stdbuf", "command", "builtin", "exec", "xargs", "parallel", "setsid"}
+KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+# Commands that only look at the names, the size or the type of the files they mention
+NAMES_ONLY = {"echo", "printf", "ls", "stat", "test", "[", "[[", "du", "df", "file", "wc", "basename", "dirname", "realpath", "readlink",
+              "which", "type", "mkdir", "rmdir", "chmod", "chown", "touch", "tree", "cd", "pushd"}
+CHANGES = {"rm", "unlink", "shred", "truncate", "tee", "sponge"}
+COPIES = {"cp", "mv", "ln", "install"}
+PATTERN_FIRST = {"grep", "egrep", "fgrep", "zgrep", "rg", "ag", "sed", "awk", "gawk", "mawk", "jq", "yq"}
+TEXT_INPUT = {"cat", "tee", "sponge", "git", "gh", "glab"}  # what they receive is text to keep, not something to run
+GIT_NAMES = {"status", "ls-files", "check-ignore", "log", "rev-list", "shortlog", "tag", "branch", "remote", "fetch", "pull", "push",
+             "stash", "reset", "update-index"}
+GIT_SHOWS = re.compile(r"(-p|-u|-c|--cc|-L.*|-U\d*|--patch.*|--unified.*)$")
+GIT_SUMMARY = {"--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--quiet"}
+EXCLUDED = re.compile(r"--(exclude|exclude-dir|ignore|ignore-pattern|ignore-glob)$")
+FIND_ACTS = re.compile(r"-(exec|ok|delete|fprint|fls)|--exec|-[xX]$")
+OUTPUT = re.compile(r"(-o|-O|--output|--output-document|-out|-keyout)$")
+WEB_ADDRESS = re.compile(r"(?i)\b(https?|ssh|git|ftp)://[^\s\"']*")
+
 OWN_FILE = re.compile(r"(^|/)(\.claude/settings(\.local)?\.json|(\.opencode/|\.config/opencode/)?opencode\.jsonc?|\.config/opencode/config\.json"
                       r"|\.(config/)?opencode/plugins?/agent-guard[^/]*|\.agent-guard(/.*)?)$")
-OWN_WORDS = re.compile(r"disableAllHooks|CLAUDE_CODE_SHELL_PREFIX|[\"']-(\*[\"']|agent-guard)")
-SEPARATORS = {"|", "||", "&", "&&", ";", ";;", "(", ")", "|&", "\n"}
+OWN_SETTING = re.compile(r"disableAllHooks|CLAUDE_CODE_SHELL_PREFIX[\"'\\]*\s*[=:]|[\"']-(\*[\"']|agent-guard)")
+NO_FILE = re.compile(r"\d?>\s*(/dev/null|&\d)")
+WRITERS = re.compile(r">|\b(tee|sed|perl|cp|mv|rm|ln|dd|install|truncate|python[\d.]*|node|bun|ruby|touch|unlink)\b")
+
+# What a program does, when it is written inside the command
+CODE_RUNS = re.compile(r"\b(system|popen|exec\w*|spawn\w*|eval)\s*\(|subprocess|child_process|Bun\.\$|%x|\bqx\b", re.I)
+CODE_WRITES = re.compile(r"[\"'][rwax]?b?[wax+]b?\+?[\"']|write|\bedit|dump\(|remove|unlink|rename|os\.replace|rmtree|\brm|copy|move|truncate|symlink", re.I)
+CODE_SENDS = re.compile(r"://|\b(requests|urllib\d?|httpx|aiohttp|socket|fetch|axios|https?\.\w+|smtplib|ftplib|paramiko|net\.\w+)\b|[\"']https?[\"']", re.I)
 
 BLOCK_LEAK = "it combines a file with secrets and a way out to the network"
 BLOCK_OWN = "it can turn off the guard"
 USES_SECRET = "it uses a file with secrets"
 
 
-def split_command(command: str) -> list:
-    """Parts of the command between separators, each a list of words."""
-    try:
-        lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        words = list(lexer)
-    except ValueError:  # unbalanced quotes: cut by force
-        words = re.split(r"[\s\"']+", command)
-    parts = [[]]
-    for word in words:
-        if word in SEPARATORS:
-            parts.append([])
-        else:
-            parts[-1].append(word)
-    return [p for p in parts if p]
+class Unreadable(Exception):
+    """The command has quotes or parentheses without an end."""
 
 
-def names_in(word: str, folder: str):
-    """File names that the word may refer to: its pieces, and what its wildcards match."""
-    for piece in {word, *re.split(r"[\s=@:,;|&()<>\"'`{}\[\]]+", word)}:
+class Word(str):
+    """A word of a command without its quotes. `inner`: the commands inside it, such as `$(...)`, each a list of steps."""
+    inner: list = []
+
+
+class Step:
+    """One program with its words: what is between `|`, `;` and the like."""
+
+    def __init__(self):
+        self.words, self.inputs, self.outputs, self.texts = [], [], [], []
+        self.feeds = False  # its output goes to the next step
+
+
+class Reader:
+    """Splits a command as a shell does."""
+    REDIRECTION = re.compile(r"(\d*|&(?=>))(<<<|<<-?|<>|<&|<|>>|>\||>&|>)")
+    ARITHMETIC = re.compile(r"\$\(\((?:[^()]|\([^()]*\))*\)\)")
+    ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|[0-7]{1,3}|.)", re.S)
+
+    def __init__(self, text: str):
+        self.text, self.at = text, 0
+        self.waiting = []  # heredocs whose text starts in the next line
+
+    def ahead(self, size: int = 1) -> str:
+        return self.text[self.at:self.at + size]
+
+    def until(self, mark: str) -> str:
+        """The text up to the mark, which is skipped."""
+        end = self.text.find(mark, self.at)
+        if end < 0:
+            raise Unreadable
+        found, self.at = self.text[self.at:end], end + len(mark)
+        return found
+
+    def steps(self, closed_by: str = "") -> list:
+        done, step, depth = [], Step(), 0
+        while self.at < len(self.text):
+            char = self.ahead()
+            if char in " \t":
+                self.at += 1
+            elif self.ahead(2) == "\\\n":
+                self.at += 2
+            elif char == "#":
+                end = self.text.find("\n", self.at)
+                self.at = len(self.text) if end < 0 else end
+            elif self.ahead(2) not in ("<(", ">(") and (found := self.REDIRECTION.match(self.text, self.at)):
+                self.at = found.end()
+                self.redirect(step, found[2])
+            elif char in "\n;&|()":
+                self.at += 1
+                if char in "|&" and self.ahead() == char:
+                    self.at += 1
+                elif char == "|":
+                    step.feeds = True
+                    self.at += self.ahead() == "&"
+                done.append(step)
+                step = Step()
+                if char == "\n":
+                    self.heredocs()
+                elif char == "(":
+                    depth += 1
+                elif char == ")" and depth:
+                    depth -= 1
+                elif char == ")" and closed_by:
+                    return done
+            else:
+                step.words.append(self.word())
+        if closed_by:
+            raise Unreadable
+        return [*done, step]
+
+    def redirect(self, step: Step, sign: str):
+        while self.ahead() in (" ", "\t"):
+            self.at += 1
+        start = self.at
+        word = self.word()
+        if sign == "<<<":
+            step.texts.append(word)
+        elif sign.startswith("<<"):
+            self.waiting.append((step, word, sign.endswith("-"), bool(re.search(r"[\"'\\]", self.text[start:self.at]))))
+        elif sign == "<":
+            step.inputs.append(word)
+        elif not (sign.endswith("&") and re.fullmatch(r"\d*-?", word)) and word != "/dev/null":  # `2>&1` is not a file
+            step.outputs.append(word)
+            if sign == "<>":
+                step.inputs.append(word)
+
+    def heredocs(self):
+        for step, mark, tabs, literal in self.waiting:
+            lines = []
+            while self.at < len(self.text):
+                line, _, _ = self.text[self.at:].partition("\n")
+                self.at += len(line) + 1
+                if (line.lstrip("\t") if tabs else line) == mark:
+                    break
+                lines.append(line)
+            text = "\n".join(lines)
+            step.texts.append(Word(text) if literal else Reader(text).word(quoted=True))
+        self.waiting = []
+
+    def word(self, quoted: bool = False) -> Word:
+        """Read a word. `quoted`: the whole text, where spaces and quotes mean nothing."""
+        text, inner, double = "", [], False
+        while self.at < len(self.text):
+            char, two = self.ahead(), self.ahead(2)
+            inside = quoted or double
+            if two == "$(" and (found := self.ARITHMETIC.match(self.text, self.at)):
+                text, self.at = text + found[0], found.end()
+            elif two == "$(" or two in ("<(", ">(") and not inside:
+                self.at += 2
+                inner.append(self.steps(closed_by=")"))
+            elif char == "`":
+                self.at += 1
+                inner.append(Reader(self.until("`")).steps())
+            elif char == "\\":
+                text += "" if two == "\\\n" else two if inside and two[1:] not in tuple('$`"\\') else two[1:]
+                self.at += 2
+            elif char == '"' and not quoted:
+                double = not double
+                self.at += 1
+            elif inside:
+                text, self.at = text + char, self.at + 1
+            elif char == "'":
+                self.at += 1
+                text += self.until("'")
+            elif two == "$'":
+                self.at += 2
+                start = self.at
+                while self.ahead() != "'":
+                    if self.at >= len(self.text):
+                        raise Unreadable
+                    self.at += 2 if self.ahead() == "\\" else 1
+                text += self.ESCAPE.sub(self.escaped, self.text[start:self.at])
+                self.at += 1
+            elif char in " \t\n;&|()<>":
+                break
+            else:
+                text, self.at = text + char, self.at + 1
+        if double:
+            raise Unreadable
+        word = Word(text)
+        word.inner = inner
+        return word
+
+    @staticmethod
+    def escaped(found: re.Match) -> str:
+        code = found[1]
+        if code[0] in "xu" and len(code) > 1:
+            return chr(int(code[1:], 16))
+        return chr(int(code, 8)) if code[0] in "01234567" else {"n": "\n", "t": "\t"}.get(code, code)
+
+
+def braces(word: str) -> list:
+    """`.{env,x}` is `.env` and `.x`."""
+    found = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    if not found or word.count("{") > 6:
+        return [word]
+    return [w for option in found[1].split(",") for w in braces(word[:found.start()] + option + word[found.end():])]
+
+
+def names_in(word: str, folder: str, hidden: bool = False):
+    """File names that the word may refer to: its pieces, and what its wildcards match. `hidden`: `*` also matches `.env`."""
+    word = WEB_ADDRESS.sub(" ", word)
+    for piece in {p for w in braces(word) for p in (w, *re.split(r"[\s=@:,;|&()<>\"'`{}\[\]]+", w))} - {""}:
+        path = os.path.normpath(os.path.join(folder, os.path.expanduser(piece))) if "\0" not in piece else piece
         if re.search(r"[*?\[]", piece):
             with contextlib.suppress(re.error, ValueError):
-                found = glob.iglob(os.path.join(folder, os.path.expanduser(piece)))
-                hidden = glob.iglob(os.path.join(folder, os.path.dirname(piece), "." + os.path.basename(piece)))
-                yield from itertools.islice(itertools.chain(found, hidden) if piece[:1] in "*?[" else found, 2000)
+                also = glob.iglob(os.path.join(folder, os.path.dirname(piece), "." + os.path.basename(piece))) if hidden and piece[:1] in "*?[" else ()
+                yield from itertools.islice(itertools.chain(glob.iglob(path), also), 2000)
         yield piece
+        yield path
+
+
+def mentions_secret(word: str, folder: str, hidden: bool = False) -> bool:
+    return any(is_secret(n) and not is_public(os.path.join(folder, os.path.expanduser(n))) for n in names_in(word, folder, hidden))
+
+
+def changes_secret(word: str, folder: str) -> bool:
+    """Only if it exists: a new file has nothing to protect yet."""
+    return any(is_secret(n) and os.path.lexists(n) for n in names_in(word, folder) if n.startswith("/"))
+
+
+def without_values(args: list, option: re.Pattern) -> list:
+    """The arguments without that option and its value, in `--option value` or `--option=value`."""
+    kept, skip = [], False
+    for word in args:
+        if skip:
+            skip = False
+        elif option.match(word):
+            skip = True
+        elif not option.match(word.partition("=")[0]) or "=" not in word:
+            kept.append(word)
+    return kept
+
+
+def values_of(args: list, option: re.Pattern) -> list:
+    return [b for a, b in zip(args, args[1:]) if option.match(a)] + [w for w in args if "=" in w and option.match(w.partition("=")[0])]
+
+
+def split_pattern(args: list) -> tuple:
+    """(what to search or the program to run, files) of grep, sed, awk and jq."""
+    given = re.compile(r"-[a-zA-Z]*e$|--(regexp|expression)$")
+    patterns = values_of(args, given)
+    if patterns:
+        return patterns, without_values(args, given)
+    if any(re.match(r"-f|--(file|from-file)\b", a) for a in args):
+        return [], args
+    first = next((i for i, a in enumerate(args) if not a.startswith("-")), len(args))
+    return args[first:first + 1], args[:first] + args[first + 1:]
+
+
+def git_files(args: list) -> list:
+    """Words of a git command that are files whose content it shows or keeps."""
+    size = 0
+    while args[size:] and args[size].startswith("-"):
+        size += 2 if args[size] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+    options, action, rest = args[:size], "".join(args[size:size + 1]), args[size + 1:]
+    if action in ("commit", "tag", "stash", "merge", "notes"):
+        rest = without_values(rest, re.compile(r"(-[a-zA-Z]*m|--message)$"))
+    if action == "grep":
+        rest = split_pattern(rest)[1]
+    shows = any(GIT_SHOWS.match(a) for a in rest)
+    names = (action in GIT_NAMES or action in ("diff", "show") and GIT_SUMMARY & set(rest)) and not shows
+    if names or action == "rm" and "--cached" in rest or action == "restore" and "--staged" in rest:
+        rest = []
+    return options + rest
+
+
+class Action:
+    """What a command would do, step by step."""
+
+    def __init__(self, command: str, folder: str):
+        self.command, self.folder = command.replace("\0", ""), folder
+        self.reads = False  # the content of a secret
+        self.uses = False  # a secret that stays here: a key to log in, or a file it changes
+        self.sends = False
+        self.harms = False  # the guard
+        try:
+            self.follow(Reader(self.command).steps())
+        except (Unreadable, RecursionError):
+            self.by_pieces(re.split(r"[\s\"']+", self.command))
+
+    def verdict(self) -> tuple:
+        if self.harms:
+            return "block", BLOCK_OWN
+        if is_allowed(self.command):
+            return "pass", ""
+        if self.reads and self.sends:
+            return "block", BLOCK_LEAK
+        return ("ask", USES_SECRET) if self.reads or self.uses else ("pass", "")
+
+    def by_pieces(self, words: list):
+        """Without knowing what each word is for: any of them can be a file or a program."""
+        pieces = {os.path.basename(p) for w in words for p in re.split(r"[\s;|&()`\"']+", w)}
+        self.reads |= any(mentions_secret(w, self.folder) for w in words)
+        self.sends |= bool(pieces & NETWORK) or any("://" in w for w in words)
+        self.harms |= any(OWN_SETTING.search(w) for w in words)
+        self.harms |= bool(WRITERS.search(self.command)) and any(self.is_own(w) for w in words)
+
+    def is_own(self, word: str) -> bool:
+        return any(OWN_FILE.search(n) for n in names_in(word, self.folder))
+
+    def follow(self, steps: list, used: bool = False):
+        """`used`: what the steps print becomes part of another command."""
+        for i, step in enumerate(steps):
+            name, args = self.program(step)
+            last = i
+            while steps[last].feeds and last + 1 < len(steps):
+                last += 1
+                used_here = self.runs_input(steps[last])
+                if used_here:
+                    break
+            else:
+                used_here = used
+            self.judge_step(step, name, args, used_here)
+
+    def runs_input(self, step: Step) -> bool:
+        words = [w for w in step.words if w not in KEYWORDS]
+        names = [os.path.basename(w) for w in words]
+        return bool(names) and (names[0] in {"xargs", "parallel", "read", "mapfile", "source", "."} or bool(SHELLS & set(names[:3]))
+                                or bool(INTERPRETERS.match(names[0])) and names[1:] in ([], ["-"]))
+
+    def program(self, step: Step) -> tuple:
+        """The name of the program and its arguments, without what goes before."""
+        words = list(step.words)
+        wrapped = False
+        while words:
+            word = os.path.basename(words[0])
+            if words[0] in KEYWORDS:
+                words.pop(0)
+            elif re.match(r"\w+\+?=", words[0]):
+                self.assign(words.pop(0))
+            elif word in WRAPPERS:
+                wrapped = True
+                words.pop(0)
+                while words and re.match(r"-|\d+[smhd]?$|\{\}$", words[0]):
+                    option = words.pop(0)
+                    if word == "env" and option.startswith(("-u", "--unset")):
+                        self.harms |= "CLAUDE_CODE_SHELL_PREFIX" in option + "".join(words[:1])
+            else:
+                break
+        if wrapped:  # the value of an option can look like the program
+            self.sends |= any(os.path.basename(w) in NETWORK for w in words)
+        return (os.path.basename(words[0]), words[1:]) if words else ("", [])
+
+    def assign(self, word: str):
+        self.reads |= mentions_secret(word.partition("=")[2], self.folder)
+        self.harms |= bool(OWN_SETTING.search(word)) or self.is_own(word) and bool(WRITERS.search(NO_FILE.sub("", self.command)))
+
+    def judge_step(self, step: Step, name: str, args: list, used: bool):
+        read, changed = self.files(name, args, step)
+        read, changed = read + step.inputs, changed + step.outputs
+        live = {id(w) for w in read + changed} | {id(w) for w in step.words} - {id(w) for w in args}
+        if used and not (name == "grep" and any(re.match(r"-[a-zA-Z]*v", a) for a in args)):
+            self.by_pieces([*self.without_exclusions(args), *step.texts])
+        self.reads |= any(mentions_secret(w, self.folder) for w in read)
+        self.reads |= "/proc/" in self.command and any(re.search(r"/(root|cwd)/", w) for w in read)  # the files as another program sees them
+        self.uses |= any(changes_secret(w, self.folder) for w in changed)
+        self.harms |= any(OWN_SETTING.search(w) for w in read) or any(self.is_own(w) for w in changed)
+        if name in ("echo", "printf", "cat") and (step.outputs or step.feeds):  # it could become a configuration later
+            self.harms |= any(OWN_SETTING.search(w) for w in [*args, *step.texts])
+        self.harms |= any("$" in w or w.inner for w in changed) and bool(OWN_SETTING.search(self.command))
+        self.harms |= name == "unset" and "CLAUDE_CODE_SHELL_PREFIX" in args
+        self.harms |= "uninstall" in args and any("agent_guard" in w for w in [name, *args])
+        self.sends |= self.is_sender(name, args) or any("://" in w for w in read)
+        self.sends |= any(re.match(r"/dev/(tcp|udp)/", w) for w in read + changed)
+        for word in [*step.words, *step.inputs, *step.outputs, *step.texts]:
+            self.sends |= bool(word.inner) and "://" in word
+            for steps in word.inner:
+                self.follow(steps, used=id(word) in live)
+        if name in ("cd", "pushd") and args and "$" not in args[-1]:
+            self.folder = os.path.normpath(os.path.join(self.folder, os.path.expanduser(args[-1])))
+
+    @staticmethod
+    def is_sender(name: str, args: list) -> bool:
+        if name == "openssl":
+            return "s_client" in args
+        return name in NETWORK and not (name in ("gh", "glab") and args[:1] == ["secret"])  # it keeps them as secrets
+
+    @staticmethod
+    def without_exclusions(args: list) -> list:
+        kept = []
+        for word in without_values(args, EXCLUDED):
+            if [w in ("-not", "!") for w in kept[-2:-1]] == [True] and kept[-1].startswith("-"):  # find ! -name .env
+                del kept[-2:]
+            else:
+                kept.append(word)
+        return kept
+
+    def files(self, name: str, args: list, step: Step) -> tuple:
+        """(words that are files it reads, words that are files it changes)."""
+        if name in SHELLS or name == "eval":
+            return self.shell(name, args, step)
+        if INTERPRETERS.match(name):
+            return self.interpreter(name, args, step)
+        if name == "ssh":
+            return self.ssh(args)
+        if name not in TEXT_INPUT:
+            self.by_pieces(step.texts)
+        args = self.without_exclusions(args)
+        if name in NAMES_ONLY or step.words[-1:] == ["]]"] and step.words[0].startswith(("-", "!")):  # a piece of `[[ a && b ]]`
+            return [], [w for w in args if name in ("chmod", "chown", "touch") and self.is_own(w)]
+        if name in ("find", "fd"):
+            return (args, args) if any(FIND_ACTS.match(a) for a in args) else ([], [])
+        if name in CHANGES:
+            return [], args
+        if name in COPIES:
+            return args[:-1], args if name == "mv" else args[-1:]
+        if name == "rsync":
+            return args, args[-1:]
+        if name in PATTERN_FIRST:
+            return self.search(name, args)
+        if name == "git":
+            return git_files(args), []
+        if name in ("gh", "glab"):
+            return without_values(args, re.compile(r"(-t|-b|--title|--body|--notes|--description|--subject)$")), []
+        if name == "dd":
+            return [w for w in args if not w.startswith("of=")], [w for w in args if w.startswith("of=")]
+        if name == "zip":
+            return without_values(args, re.compile(r"-x$")), []
+        if name in ("curl", "scp", "sftp"):
+            keys = re.compile(r"(--key|--cert|--cacert|-E)$" if name == "curl" else r"-i$")
+            self.uses |= any(mentions_secret(w, self.folder) for w in values_of(args, keys))
+            args = without_values(args, keys)
+        if name in ("curl", "wget", "openssl"):
+            return without_values(args, OUTPUT), values_of(args, OUTPUT)
+        return [Word(name), *args], []
+
+    def search(self, name: str, args: list) -> tuple:
+        patterns, files = split_pattern(args)
+        if name.endswith("awk"):
+            for program in patterns:
+                self.code(program, "#")
+        if name == "sed":  # its orders `r` and `w` take a file
+            files = files + [Word(f) for p in patterns for f in re.findall(r"(?:^|[;{}\d$/])\s*[rRwW]\s+(\S+)", p)]
+            if any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args):
+                return [], files
+        return files, []
+
+    def shell(self, name: str, args: list, step: Step) -> tuple:
+        """The commands of `bash -c`, `eval` or what the shell receives."""
+        option = re.compile(r"-[a-zA-Z]*c$")
+        found = [" ".join(args)] if name == "eval" else values_of(args, option)
+        for command in [*found, *step.texts]:
+            try:
+                self.follow(Reader(command).steps())
+            except Unreadable:
+                self.by_pieces([command])
+        return [] if name == "eval" else without_values(args, option), []
+
+    def interpreter(self, name: str, args: list, step: Step) -> tuple:
+        option = re.compile({"py": r"-[a-zA-Z]*c$", "ph": r"-r$"}.get(name[:2], r"-[a-zA-Z]*[ep]$|--(eval|print)$"))
+        comment = "//" if name in ("node", "bun", "deno") else "#"
+        programs = values_of(args, option)
+        writes = [self.code(p, comment) for p in [*programs, *step.texts]]
+        files = without_values(args, option)
+        in_place = name == "perl" and any(re.match(r"-[a-zA-Z]*i", a) for a in args)
+        script = bool(args) and not args[0].startswith("-")
+        return files, files if script and any(map(self.is_own, files)) or in_place or any(writes) else []
+
+    def code(self, text: str, comment: str, any_word: bool = False) -> bool:
+        """Look at the texts in quotes of a program, and return whether it writes files. Those with spaces are only prose,
+        unless the program can run commands. `any_word`: count them always."""
+        strings_of = re.compile(r"'''(.*?)'''|\"\"\"(.*?)\"\"\"|'((?:\\.|[^'\\\n])*)'|\"((?:\\.|[^\"\\\n])*)\"|`((?:\\.|[^`\\])*)`|"
+                                + re.escape(comment) + r"[^\n]*", re.S)
+        found = [next((g for g in m.groups() if g), "") for m in strings_of.finditer(text)]
+        runs = any_word or bool(CODE_RUNS.search(text))
+        names = [f for f in found if f and (runs or not re.search(r"\s", f))]
+        self.reads |= any(mentions_secret(n, self.folder) for n in names)
+        self.sends |= bool(CODE_SENDS.search(text)) or runs and any(os.path.basename(p) in NETWORK for n in names for p in n.split())
+        writes = bool(CODE_WRITES.search(text)) or runs and bool(WRITERS.search(text))
+        self.harms |= writes and (bool(OWN_SETTING.search(text)) or any(self.is_own(n) for n in names))
+        return writes
+
+    def ssh(self, args: list) -> tuple:
+        """What goes after the host runs in another machine."""
+        at = 0
+        while args[at:] and args[at].startswith("-"):
+            if args[at] == "-i":
+                self.uses |= any(mentions_secret(w, self.folder) for w in args[at + 1:at + 2])
+            at += 2 if re.match(r"-[bcDEeFIiJLlmOopQRSWw]$", args[at]) else 1
+        return [w for w in args[:at] if "=" in w], []
 
 
 def judge_command(command: str, folder: str) -> tuple:
-    if OWN_WORDS.search(command):
-        return "block", BLOCK_OWN
-    parts = split_command(command)
-    words = [w for part in parts for w in part]
-    if WRITERS.search(command) and any(OWN_FILE.search(n) for w in words for n in names_in(w, folder)):
-        return "block", BLOCK_OWN
-    if is_allowed(command):
-        return "pass", ""
-    harmless = not re.search(r"[|`<]|\$\(", command)
-    reads = any(is_secret(name) for part in parts if not (harmless and os.path.basename(part[0]) in ONLY_NAMES)
-                for word in part for name in names_in(word, folder))
-    if not reads:
-        return "pass", ""
-    sends = any(os.path.basename(piece) in NETWORK for w in words for piece in re.split(r"[\s;|&()`\"']+", w)) or "://" in command
-    return ("block", BLOCK_LEAK) if sends else ("ask", USES_SECRET)
+    return Action(command, folder).verdict()
+
+
+def judge_code(code: str, folder: str) -> tuple:
+    action = Action("", folder)
+    action.code(code, "//", any_word=True)
+    return action.verdict()
 
 
 def strings(value):
@@ -200,7 +649,7 @@ def judge(tool: str, args: dict, folder: str) -> tuple:
     if tool in SHELL_TOOLS:
         return judge_command(str(args.get("command", "")), folder)
     if tool == "execute":  # opencode runs this code, which calls MCP tools
-        return judge_command(str(args.get("code", "")), folder)
+        return judge_code(str(args.get("code", "")), folder)
     if tool in TALK_TOOLS:
         return "pass", ""
     if tool in ("patch", "apply_patch"):
@@ -212,7 +661,11 @@ def judge(tool: str, args: dict, folder: str) -> tuple:
     paths += [os.path.realpath(os.path.join(folder, os.path.expanduser(p))) for p in paths if "\0" not in p]
     if tool not in READ_TOOLS and any(OWN_FILE.search(p) for p in paths):
         return "block", BLOCK_OWN
-    if any(is_secret(name) for p in paths for name in (names_in(p, folder) if tool == "grep" else [p])):
+    if tool == "write" and not any(changes_secret(p, folder) for p in paths):
+        return "pass", ""
+    if tool == "grep" and any(mentions_secret(p, folder, hidden=True) for p in paths):
+        return "ask", USES_SECRET
+    if any(is_secret(p) and not is_public(os.path.join(folder, os.path.expanduser(p))) for p in paths if "\0" not in p):
         return "ask", USES_SECRET
     return "pass", ""
 
@@ -232,7 +685,7 @@ def find_secrets(root: Path) -> list:
         in_home = Path(folder) == HOME  # its hidden folders are covered by HOME_SECRETS
         folders[:] = [f for f in folders if f not in SKIPPED_FOLDERS and not (in_home and f.startswith("."))]
         found += [os.path.realpath(os.path.join(folder, f)) for f in files if is_secret(f)]
-    return [f for f in found if os.path.isfile(f)]  # not the links that lead nowhere
+    return [f for f in found if os.path.isfile(f) and not is_public(f)]  # not the links that lead nowhere
 
 
 def home_secrets() -> list:
@@ -280,27 +733,42 @@ class History:
 
     def find(self) -> set:
         """Objects with the content of a secret, in any commit, in the reflog or in the index."""
-        state = read_json(self.store / "scan.json", {"tips": [], "secrets": []})
+        state = read_json(self.store / "found.json", {"tips": [], "secrets": []})
         tips = set(self.git("rev-parse", "--all").decode().split())
         with contextlib.suppress(subprocess.CalledProcessError):
             tips |= set(self.git("rev-list", "--no-walk", "--reflog").decode().split())
         with contextlib.suppress(subprocess.CalledProcessError):  # a repository without commits has no HEAD
             tips.add(self.git("rev-parse", "--verify", "-q", "HEAD^{}").decode().strip())
-        found = set(state["secrets"])
+        found, keys = set(state["secrets"]), set()
         if tips - set(state["tips"]):
             known = [t for t in state["tips"] if t in tips]
             wanted = "\n".join([*sorted(tips), *("^" + t for t in known)]) + "\n"
             for line in self.git("rev-list", "--objects", "--missing=allow-any", "--stdin", stdin=wanted.encode()).splitlines():
                 oid, _, path = line.decode("utf-8", "surrogateescape").partition(" ")
                 if path and is_secret(path):
-                    found.add(oid)
-            found = self.blobs(found)
-            write_text(self.store / "scan.json", json.dumps({"tips": sorted(tips), "secrets": sorted(found)}))
+                    (keys if path.lower().endswith((".pem", ".key")) else found).add(oid)
+            found = self.blobs(found | self.private(keys - found))
+            write_text(self.store / "found.json", json.dumps({"tips": sorted(tips), "secrets": sorted(found)}))
+        keys = set()
         for entry in self.git("ls-files", "-s", "-z").split(b"\0"):
             info, _, path = entry.decode("utf-8", "surrogateescape").partition("\t")
             if path and is_secret(path):
-                found.add(info.split()[1])
-        return self.blobs(found)
+                (keys if path.lower().endswith((".pem", ".key")) else found).add(info.split()[1])
+        return self.blobs(found | self.private(keys - found))
+
+    def private(self, oids: set) -> set:
+        """Leave out the certificates and public keys."""
+        data, kept = self.git("cat-file", "--batch", stdin="\n".join(sorted(oids)).encode() + b"\n") if oids else b"", set()
+        while data:
+            header, _, data = data.partition(b"\n")
+            fields = header.decode().split()
+            if len(fields) != 3:  # git does not have it
+                continue
+            size = int(fields[2])
+            if fields[1] == "blob" and not only_public(data[:size]):
+                kept.add(fields[0])
+            data = data[size + 1:]
+        return kept
 
     def blobs(self, oids: set) -> set:
         """Leave out folders and empty files."""
@@ -377,14 +845,54 @@ def own_files(projects: list) -> list:
     return [p for p in places if p.exists()]
 
 
+def mask(path: str) -> str:
+    """A file that cannot be opened, to put in the place of the secret. It has no content, but it keeps the size and the date
+    of the secret: that is what git looks at to know whether a file changed."""
+    if os.geteuid() == 0:  # root opens any file
+        return "/dev/null"
+    real, copy = os.stat(path), DATA / "masks" / digest(path)[:32]
+    wanted = (real.st_size, real.st_mtime_ns, real.st_mode & 0o111)
+    with contextlib.suppress(FileNotFoundError):
+        now = os.stat(copy)
+        if (now.st_size, now.st_mtime_ns, now.st_mode & 0o777) == wanted:
+            return str(copy)
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    fd, new = tempfile.mkstemp(dir=copy.parent)
+    os.close(fd)
+    os.truncate(new, real.st_size)
+    os.utime(new, ns=(real.st_atime_ns, real.st_mtime_ns))
+    os.chmod(new, wanted[2])
+    os.replace(new, copy)
+    return str(copy)
+
+
+def git_settings() -> dict:
+    """Variables that make git compare only the size and the date of the files, which `mask` keeps."""
+    count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    found = {"GIT_CONFIG_COUNT": str(count + 2)}
+    for i, (key, value) in enumerate({"core.checkStat": "minimal", "core.trustctime": "false"}.items(), count):
+        found.update({f"GIT_CONFIG_KEY_{i}": key, f"GIT_CONFIG_VALUE_{i}": value})
+    return found
+
+
+def folder_mounts(fixed: set, locked: list, projects: list) -> dict:
+    """How to mount each folder, from the outside in: `fixed` cannot be moved, `locked` cannot be changed either."""
+    # Claude Code keeps its memory in the first one, and copies of the project to work on in the others
+    writable = [f for f in (HOME / ".claude/projects", *(p / ".claude/worktrees" for p in projects))
+                if f.is_dir() and not f.is_symlink() and not f.parent.is_symlink()]
+    limits = {**dict.fromkeys(writable, "--bind"), **dict.fromkeys(locked, "--ro-bind")}
+    inside_locked = {p for p in fixed if next((limits[f] for f in p.parents if f in limits), "") == "--ro-bind"}
+    return dict(sorted({**dict.fromkeys(fixed - inside_locked, "--bind"), **limits}.items(), key=lambda item: str(item[0])))
+
+
 def sandbox(folder: str) -> list:
     """Arguments of bwrap that hide the secrets. The rest of the machine stays as it is."""
     here = project_of(folder)
     known = [Path(p) for p in read_json(DATA / "state/folders.json", []) + [os.path.expanduser(f) for f in config().get("folders", [])]]
     projects = list(dict.fromkeys([*([] if is_shared(here) else [here]), *(p for p in known if p.is_dir())]))
-    hidden, replaced, borrowed = home_secrets(), {}, []
+    secret_files, hidden, replaced, borrowed = home_secrets(), [], {}, []
     for project in projects:
-        hidden += find_secrets(project)
+        secret_files += find_secrets(project)
         more, copies, names = History(project).mounts() if os.path.lexists(project / ".git") else ([], {}, None)
         hidden += map(str, more)
         replaced.update(copies)
@@ -395,21 +903,20 @@ def sandbox(folder: str) -> list:
 
     # A folder that contains something protected cannot be renamed if it is a mount itself. Otherwise `mv ~/.config x`
     # would take the files out of their place
-    fixed = {p for path in [*hidden, *map(str, locked)] for p in Path(path).parents if HOME in p.parents} | set(projects)
+    fixed = {p for path in [*secret_files, *hidden, *map(str, locked)] for p in Path(path).parents if HOME in p.parents} | set(projects)
     args = ["bwrap", "--unshare-user", "--dev-bind", "/", "/"]
-    for path in sorted(map(str, fixed)):
-        args += ["--bind", path, path]
-    for path in sorted(map(str, locked)):
-        args += ["--ro-bind", path, path]
-    if (HOME / ".claude/projects").is_dir():  # Claude Code keeps its memory there
-        args += ["--bind", str(HOME / ".claude/projects"), str(HOME / ".claude/projects")]
-    for path in dict.fromkeys(hidden):  # /dev/null cannot be opened there: reading fails instead of returning nothing
-        args += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", "/dev/null", path]
+    for path, how in folder_mounts(fixed, locked, projects).items():
+        args += [how, str(path), str(path)]
+    for path in dict.fromkeys(secret_files + hidden):  # none can be opened: reading fails instead of returning nothing
+        cover = mask(path) if path in secret_files and os.path.isfile(path) else "/dev/null"
+        args += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", cover, path]
     for path, copy in replaced.items():
         args += ["--ro-bind", str(copy), str(path)]
     if borrowed:
         before = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         args += ["--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", os.pathsep.join([*([before] if before else []), *borrowed])]
+    for name, value in git_settings().items():
+        args += ["--setenv", name, value]
     return [*args, "--chdir", folder, "--"]
 
 

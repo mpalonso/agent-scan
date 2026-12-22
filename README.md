@@ -306,10 +306,12 @@ It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or la
 
 | Action | Claude Code | opencode |
 |---|---|---|
-| A command that names a file with secrets and a way out to the network | Blocks | Blocks |
+| A command that reads a file with secrets and has a way out to the network | Blocks | Blocks |
 | Changing the configuration that could turn off the guard | Blocks | Blocks |
 | Reading or changing a file with secrets | Asks | Blocks, because `--auto` would approve the question |
 | Any other command | Runs, but it cannot open the files with secrets (Linux) | The same |
+
+The guard reads a command as a shell does, so it does not stop one that only mentions a secret: `ls -la .env`, `git commit -m "Ignore .env"`, `grep -v .env`, `tar --exclude=.env`, or the text of a note. Creating a `.env` that does not exist and reading a `.pem` that only has certificates are normal work too. `tests/guard_commands.py` lists the everyday commands that must pass and the ones that must not.
 
 On Linux, each command runs in a sandbox where these files cannot be opened, however the command is written:
 
@@ -332,7 +334,7 @@ Without the second layer, the guard stops mistakes, not an agent that insists: a
 
 ### Commands that need a secret
 
-A program that reads `.env`, such as a development server, fails inside the sandbox. `git push` over SSH works with `ssh-agent`, but not with the key file, and Docker does not work. List the commands you trust in `~/.agent-guard/config.json`:
+A program that reads `.env`, such as a development server, fails inside the sandbox. `git push` over SSH works with `ssh-agent`, but not with the key file, and `gh` and Docker do not work. They are not allowed by default because both can run other programs, which would see the secrets too. List the commands you trust in `~/.agent-guard/config.json`:
 
 ```json
 { "allow": ["npm run dev", "docker compose *"], "folders": ["~/work"] }
@@ -353,7 +355,7 @@ In Claude Code, a command that you approve when the guard asks can also see the 
 - **Programs that were already running** and accept orders in other ways, such as an editor.
 - Leaks of anything that is not a secret file, such as your code.
 
-Commands cannot change `.claude`, `.opencode` or `~/.claude` (except `~/.claude/projects`) either. The guard creates the first two in the project, empty, if they do not exist.
+Commands cannot change `.claude`, `.opencode` or `~/.claude` either, except `~/.claude/projects` and `.claude/worktrees`. The guard creates the first two in the project, empty, if they do not exist.
 
 A command cannot commit or stash a hidden file, and `git log -p` stops at the commit that contains it.
 
