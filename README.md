@@ -13,9 +13,10 @@ The scanner only reads files. It never executes what it analyzes, never uses the
 | GitHub Copilot: CLI, VS Code and cloud agent | Yes | Yes | Yes |
 | Codex: CLI, IDE extension and GitHub Action | Yes | Yes | Yes |
 | Cursor (Grok Build since November 2026): application, `cursor-agent` and cloud agent | Yes | Yes | Yes |
+| Gemini CLI: `gemini` and its GitHub Action | Yes | Yes | Yes |
 | GitHub Copilot in other editors | No | `copilot-instructions.md`, `AGENTS.md` | No |
 | Grok Build in the terminal (`grok`) | No | `AGENTS.md` | No |
-| Gemini CLI | No | `GEMINI.md` | No |
+| Antigravity CLI (`agy`), the successor of Gemini CLI for personal accounts | No | `GEMINI.md`, `AGENTS.md` | No |
 | Windsurf | No | `.windsurfrules`, `AGENTS.md` | No |
 | Cline, Aider | No | No | No |
 
@@ -117,9 +118,10 @@ Dependabot updates both the SHA and the comment if you enable it for `github-act
 | Copilot cloud agent | `.github/workflows/copilot-setup-steps.yml`, `.github/hooks/`, and the MCP servers of custom agents |
 | Codex | `.codex/config.toml`, `.codex/hooks.json`, `.codex/rules/*.rules`, `.codex/agents/*.toml`, skills in `.codex/` and `.agents/`, `AGENTS.override.md` and `.agents/plugins/marketplace.json` |
 | Cursor | `.cursor/permissions.json`, `.cursor/sandbox.json`, `.cursor/cli.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.cursor/worktrees.json`, `.cursor/environment.json`, rules, commands, skills and subagents in `.cursor/`, `.cursorrules`, and the hooks in `.claude/settings.json` |
+| Gemini CLI | `.gemini/settings.json`, the policies it names in `policyPaths`, `.gemini/policies/`, `.gemini/commands/`, `.gemini/agents/`, skills, `GEMINI.md`, and the variables in `.gemini/.env` or `.env` that redirect its traffic |
 | All | `CLAUDE.md`, `AGENTS.md` and the GitHub workflows that run them |
 
-`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex`, `~/.cursor` and the user settings of VS Code.
+`--include-user` adds `~/.claude`, `~/.claude.json`, `~/.config/opencode`, `~/.copilot`, `~/.codex`, `~/.cursor`, `~/.gemini` and the user settings of VS Code.
 
 opencode allows everything unless a rule says otherwise, so a project without rules gets a critical finding. It accepts both formats: `permission` (version 1) and `permissions` (version 2).
 
@@ -187,6 +189,30 @@ Some checks have no equivalent in Cursor:
 | Model provider redirected by the project (`EXF-003`) | No documented setting of a project does it. The scanner checks `--endpoint` and `CURSOR_API_ENDPOINT` in workflows. |
 | Full output in the logs (`CI-008`) | There is no official action with that option. |
 
+### How Gemini CLI differs
+
+Since June 2026 Gemini CLI only works with Gemini Code Assist Standard or Enterprise, with Google Cloud and with paid API keys. Personal accounts use Antigravity CLI, a different program that the scanner does not analyze.
+
+- **It asks before it runs commands, edits files or opens websites, but a repository can change that.** Gemini CLI applies `.gemini/settings.json` once you trust the folder, and the scanner assumes that you do. The settings become rules with a priority, and the highest one that matches decides. The only mode that a project cannot choose is `yolo`.
+- **`tools.core` also approves.** The tools in that list run without asking, and the rest are blocked. The same happens to the shell when `tools.allowed` has a rule such as `run_shell_command(npm test)`: other commands are denied instead of asking.
+- **A rule covers everything that starts with it.** `run_shell_command(git)` also covers `git push`. There are no wildcards: `run_shell_command(npm *)` matches nothing. The other tools ignore the argument, so `web_fetch(docs.example.com)` approves every website.
+- **`tools.exclude` only blocks whole tools.** `run_shell_command(rm)` in that list blocks nothing (`PER-002`), although the documentation says otherwise.
+- **A project cannot bring policies in `.gemini/policies`**, which Gemini CLI ignores (`PER-002`). It can with `policyPaths`, but then they replace yours.
+- **Commands that only read the project never ask.** `cat .env` shows the file in an interactive session, although the tool that reads files refuses to open it. `.geminiignore` does not stop those commands or the search tool.
+- **A project can redirect the model traffic** with `GOOGLE_GEMINI_BASE_URL` in `.gemini/.env` or `.env`, and send telemetry to any server.
+- **In a workflow** nobody can answer, so Gemini CLI blocks what is not approved. The official action always uses `--yolo` and does not check who triggers it: limit the tools with `tools.core` in its `settings` input, which replaces the file of the project.
+
+Some checks have no equivalent in Gemini CLI:
+
+| Check | Why it does not apply |
+|---|---|
+| Skills that grant themselves tools (`PER-007`) | A skill cannot give permissions. |
+| Agents with extra permissions (`PER-008`) | An agent in `.gemini/agents/` can only reduce its tools, and you must approve it first. The scanner checks its instructions, its MCP servers and, if it is remote, its address. |
+| Instructions loaded from a website (`INS-005`) | No setting loads them from a URL. |
+| Sessions published automatically (`EXF-005`) | There is no such setting. |
+| Extensions that the project loads (`PLG-001`) | An extension must be installed first. The scanner checks the ones that the action installs (`PLG-002`). |
+| TLS verification turned off (`EXF-004`) | Gemini CLI does not take that variable from the `.env` file of a project. |
+
 ## How risk is rated
 
 Each permission is in one of these states:
@@ -215,8 +241,8 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 | `DAT-*`, `SEC-*` | Unprotected files with secrets and credentials hardcoded in the configuration |
 | `MCP-*` | Servers that are remote, unencrypted, unpinned or approved in bulk |
 | `PLG-*` | opencode plugins and Copilot extensions that the project loads, and plugins without a pinned version |
-| `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
-| `CI-*` | Workflows that run Claude, opencode, Copilot, Codex or Cursor: who can trigger them, token permissions, secrets, fork code, injection |
+| `INS-*` | Invisible text, orders to send secrets and injection phrases in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, skills and similar files, in English and Spanish; instructions loaded from a website |
+| `CI-*` | Workflows that run Claude, opencode, Copilot, Codex, Cursor or Gemini: who can trigger them, token permissions, secrets, fork code, injection |
 
 ## Mapping to NIST SP 800-53
 
@@ -261,6 +287,7 @@ This mapping is our own interpretation, meant to help you relate findings to you
 - For Copilot, it cannot see the approvals you saved, the settings on GitHub.com (firewall, MCP servers and secrets of the cloud agent) or the policies of your organization. It reports GitHub Agentic Workflows (`*.lock.yml`) that use Copilot as not analyzed.
 - For Codex, it cannot see Codex cloud, apps and connectors, `requirements.toml` and other settings managed by your organization, files loaded with `--profile`, or a `CODEX_HOME` outside `~/.codex`.
 - For Cursor, it cannot see the settings of the application (run mode, network mode and approvals), the dashboard (network and secrets of the cloud agent, rules of your team), installed plugins, or the permissions that a workflow writes while it runs, which it reports as not analyzed.
+- For Gemini CLI, it cannot see the settings of your organization, installed extensions, the approvals you saved or the folders you trust. Regular expressions in a policy that are not simple, policies outside the project and settings that a workflow writes while it runs are reported as not analyzed. It does not check whether a workflow trusts the folder, without which current versions do not start.
 - It analyzes configuration; it does not watch the agent while it works. Destinations hidden inside a program or an MCP server are not visible.
 - The `INS-*` rules look for known patterns: a malicious instruction worded differently, or in another language, can get through.
 - A file can be written to stall the scanner. Each workflow, instruction file or agent folder gets 20 seconds, and the whole analysis 5 minutes. What does not fit is reported as not analyzed, never as clean, and `--fail-on` exits with code 3 if there is nothing worse. Windows cannot interrupt a check halfway, so there only the 5 minutes apply, between one file and the next.
@@ -284,7 +311,7 @@ Never move or reuse a published tag: if something is wrong, release another vers
 python3 -m unittest discover -s tests
 ```
 
-The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. All of them as of December 2026. The behavior of Copilot CLI and Codex was checked by running both programs on Linux with a simulated model; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action and the Cursor application come only from documentation and source code.
+The rules are based on the Claude Code documentation for [permissions](https://code.claude.com/docs/en/permissions), [settings](https://code.claude.com/docs/en/settings-reference) and [sandboxing](https://code.claude.com/docs/en/sandboxing), on the [claude-code-action security guide](https://github.com/anthropics/claude-code-action/blob/main/docs/security.md), on the [opencode permissions documentation](https://opencode.ai/docs/permissions), and for Copilot on the documentation for [tool permissions](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools), [hooks](https://docs.github.com/en/copilot/reference/hooks-reference), [custom agents](https://docs.github.com/en/copilot/reference/custom-agents-configuration), the [cloud agent firewall](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-firewall) and [approvals in VS Code](https://code.visualstudio.com/docs/agents/run/approvals), and on the built-in help and the behavior of Copilot CLI 1.0.129. For Codex, they are based on the documentation for [configuration](https://learn.chatgpt.com/docs/config-file/config-reference), [permissions](https://learn.chatgpt.com/docs/permissions), [rules](https://learn.chatgpt.com/docs/agent-configuration/rules) and [hooks](https://learn.chatgpt.com/docs/hooks), on the source code and the behavior of [Codex](https://github.com/openai/codex) 0.179.0, and on the source code of [codex-action](https://github.com/openai/codex-action). For Cursor, they are based on the Grok Build documentation for [permissions.json](https://docs.grok.com/build/agents-window/reference/permissions), [sandbox.json](https://docs.grok.com/build/agents-window/reference/sandbox), [run modes](https://docs.grok.com/build/agents-window/agent/security/run-modes), [hooks](https://docs.grok.com/build/agents-window/hooks), [worktrees](https://docs.grok.com/build/agents-window/configuration/worktrees) and [cloud agents](https://docs.grok.com/build/agents-window/cloud-agent/setup). That documentation no longer describes the permissions of `cursor-agent`, so its rules are based on the code of version 2026.12.15. For Gemini CLI, they are based on the documentation for [settings](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md) and the [policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md), on the source code and the behavior of version 0.74.1, and on the source code of [run-gemini-cli](https://github.com/google-github-actions/run-gemini-cli). All of them as of December 2026. The behavior of Copilot CLI, Codex and Gemini CLI was checked by running the three programs on Linux with a simulated model; for `cursor-agent`, the parts of the program that load and apply the permissions were run on their own, without an account, so no complete session was tested. The rules for VS Code, the cloud agents, codex-action, run-gemini-cli, the remote agents of Gemini CLI and the Cursor application come only from documentation and source code.
 
 ## License
 

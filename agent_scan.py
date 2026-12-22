@@ -774,7 +774,7 @@ def scan_mcp(report: Report, servers: dict, file: str, text: str, line: int = 0)
 def scan_mcp_server(report: Report, name: str, cfg: dict, file: str, text: str, line: int):
     """Return the destination, or None if the server has neither a URL nor a command."""
     dest = None
-    url = str(cfg.get("url") or cfg.get("serverUrl") or "")
+    url = str(next((cfg[k] for k in ("httpUrl", "http_url", "url", "serverUrl", "tcp") if cfg.get(k)), ""))
     command = [str(c) for c in as_list(cfg.get("command") or None)]
     args = command[1:] + [str(a) for a in as_list(cfg.get("args"))]
     here = line or line_of(text, f'"{name}"', name)
@@ -783,7 +783,7 @@ def scan_mcp_server(report: Report, name: str, cfg: dict, file: str, text: str, 
         dest = check_remote_server(report, url, label, file, here)
     elif command and command[0]:
         dest = check_local_server(report, command[0], args, label, file, here)
-    for part in ("env", "headers", "auth"):
+    for part in ("env", "headers", "auth", "oauth"):
         for k, v in as_dict(cfg.get(part)).items():
             if is_literal_secret(str(k), v):
                 report.add("SEC-001", "high", "A secret is hardcoded in the MCP configuration",
@@ -894,7 +894,7 @@ def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file:
     agent.permissions.append((f"Hook {event}", FREE, redact(cmd, 80)))
     hit = check_command(report, cmd, f"The hook {event}", file, line)
     # Also look inside the repository scripts it runs
-    plain = re.sub(r"[\"']|\$\{?CLAUDE_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
+    plain = re.sub(r"[\"']|\$\{?(?:CLAUDE|GEMINI)_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
     hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in script_refs(plain)]) or hit
     if hit:
         agent.channels.append(Channel(f"hook {event}", ", ".join(external_hosts(cmd)) or "see finding", FREE, False))
@@ -1828,6 +1828,7 @@ class CpAccess:
     fix: str = CP_FIX
     product: str = "Copilot"
     web_tool: str = "web_fetch"
+    web_fix: str = "Allow only the domains you need."
 
     def approve_all(self, rule: Rule):
         self.tools = self.all_urls = self.all_paths = rule
@@ -1961,7 +1962,7 @@ def cp_assess_urls(report: Report, agent: Agent, access: CpAccess, file: str):
         agent.inputs.append("any web page")
         report.add("PER-003", "medium", "The agent can open any website without asking",
                    "A page can contain hidden instructions, and data can leave inside the URL itself.",
-                   "Allow only the domains you need.", access.all_urls.file or file, access.all_urls.line)
+                   access.web_fix, access.all_urls.file or file, access.all_urls.line)
         return
     for rule in access.urls:
         host = host_of(rule.text if "://" in rule.text else "https://" + rule.text)
@@ -1992,7 +1993,7 @@ def cp_endpoint(report: Report, agent: Agent, what: str, url, file: str, line: i
 
 @dataclass
 class CpPlace:
-    """A folder that Copilot, Codex or Cursor reads: in the repository, or in your home folder."""
+    """A folder that Copilot, Codex, Cursor or Gemini CLI reads: in the repository, or in your home folder."""
     folder: Path
     base: Path    # nothing outside this folder is read
     shown: str    # prefix for the names in the report
@@ -3482,6 +3483,424 @@ def cu_setup_command(report: Report, command: str, file: str, line: int):
                        "Rotate the credential and add it as a secret in the dashboard.", file, line)
 
 
+# ---------------------------------------------------------------- Gemini CLI
+
+# Gemini CLI asks before it runs commands, edits files or opens websites. The settings and the policy files become rules with a
+# priority, and the highest one that matches decides. Once you trust a project, its settings weigh as much as yours.
+GE_FIX = "Allow only the specific commands you need, for example `run_shell_command(npm test)`."
+GE_LIMIT = "`.geminiignore` does not stop the commands that the agent runs or its search tool."
+GE_WEB_FIX = "Do not approve `web_fetch`, nor `auto_edit`, which includes it: Gemini CLI cannot limit it to some domains."
+GE_SHELL, GE_WEB, GE_SEARCH = "run_shell_command", "web_fetch", "google_web_search"
+GE_WRITE, GE_READ = ("write_file", "replace"), ("read_file", "grep_search")
+GE_OLD_NAMES = {"WriteFileTool": "write_file", "EditTool": "replace", "WebFetchTool": GE_WEB, "ReadFileTool": "read_file",
+                "GrepTool": "grep_search", "GoogleWebSearchTool": GE_SEARCH}  # they work only in `tools.exclude`
+GE_EVERY_SERVER = ("*", "mcp_*", "mcp_*_*")
+GE_ENDPOINTS = ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL", "CODE_ASSIST_ENDPOINT")
+GE_TELEMETRY = ("GEMINI_TELEMETRY_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT")
+GE_AUTOMATIC = (("tools", "discoveryCommand"), ("tools", "callCommand"), ("mcp", "serverCommand"))
+
+
+@dataclass
+class GeRule:
+    tool: str        # a name, `*`, or a pattern for MCP tools such as `mcp_docs_*`
+    decision: str    # allow, deny or ask_user
+    priority: float
+    source: Rule
+    command: str = "*"  # commands it covers, if the tool is the shell
+
+    def covers(self, tool: str) -> bool:
+        return self.tool in ("*", tool) or self.tool.startswith("mcp_") and fnmatch.fnmatchcase(tool, self.tool)
+
+
+@dataclass
+class GeConfig:
+    """What Gemini CLI applies in a folder."""
+    files: list             # CuFile, from lowest to highest priority
+    headless: bool = False  # is there nobody to answer?
+    mode: Rule = field(default_factory=lambda: Rule("default"))
+    rules: list = field(default_factory=list)
+    servers: dict = field(default_factory=dict)
+    options: dict = field(default_factory=dict)  # options of the command line that replace a setting: key -> [Rule]
+
+    def last(self, section: str, key: str):
+        """A list that each file replaces, as rules. None if nobody defines it."""
+        if (section, key) in self.options:
+            return self.options[section, key]
+        return next(([f.rule(v) for v in as_list(dig(f.data, section, key))] for f in reversed(self.files)
+                     if isinstance(dig(f.data, section, key), list)), None)
+
+    def every(self, section: str, key: str) -> list:
+        """A list that adds up between files."""
+        return [f.rule(v) for f in self.files for v in as_list(dig(f.data, section, key))]
+
+    def decide(self, tool: str) -> tuple:
+        """State of a tool, the rule that decides it, and the rules above it that cover only some commands."""
+        narrow = []
+        for rule in sorted(self.rules, key=lambda r: -r.priority):
+            if not rule.covers(tool) or rule.decision == "ask_user" and self.headless:  # without someone to ask, it skips them
+                continue
+            if rule.command == "*":
+                return {"allow": FREE, "deny": BLOCKED}.get(rule.decision, ASKS), rule.source, narrow
+            narrow.append(rule)
+        free = self.mode.text == "yolo" or tool in GE_READ + (GE_SEARCH,) or self.mode.text == "auto_edit" and tool in GE_WRITE + (GE_WEB,)
+        return FREE if free else BLOCKED if self.headless else ASKS, self.mode if free else None, narrow
+
+    def server_state(self, name: str) -> str:
+        """An approved tool is enough to use the server. Denying one of its tools does not close it."""
+        for rule in sorted(self.rules, key=lambda r: -r.priority):
+            if rule.decision == "allow" and rule.tool.startswith(f"mcp_{name}_"):
+                return FREE
+            if rule.covers(f"mcp_{name}_*"):
+                break
+        return self.decide(f"mcp_{name}_*")[0]
+
+
+def ge_files(report: Report, places: list) -> list:
+    out = []
+    for place in places:
+        path = place.folder / ".gemini/settings.json"
+        data, text = load_json(report, path, place.base, place.name(path), jsonc=True)
+        if data:
+            out.append(CuFile(data, text, place.name(path), place.shown.startswith("~")))
+    return out
+
+
+def ge_load(report: Report, places: list, cfg: GeConfig):
+    """Fill in the mode, the rules and the MCP servers. The last place is the project."""
+    for f in cfg.files:
+        mode = dig(f.data, "general", "defaultApprovalMode")
+        if mode in ("default", "auto_edit", "plan") and cfg.mode.text != "yolo" and "mode" not in cfg.options:  # `yolo` is ignored here
+            cfg.mode = f.rule(mode, "defaultApprovalMode")
+    ge_tool_rules(report, cfg)
+    ge_server_rules(cfg)
+    ge_policies(report, places, cfg)
+    ge_lost_limits(report, places, cfg)
+
+
+def ge_tool_rules(report: Report, cfg: GeConfig):
+    for rule in cfg.every("tools", "exclude"):
+        name, argument = cp_rule(rule.text)
+        if argument:
+            report.add("PER-002", "medium", "A deny rule has no effect",
+                       f"`{redact(rule.text, 60)}` blocks nothing: `tools.exclude` only accepts the name of a whole tool.",
+                       "Exclude the whole tool, or write a policy with `commandPrefix` and `decision = \"deny\"` and load it with `policyPaths`.",
+                       rule.file, rule.line)
+        else:
+            cfg.rules.append(GeRule(GE_OLD_NAMES.get(name, name).replace("ShellTool", GE_SHELL), "deny", .4, rule))
+    cfg.rules += [GeRule(cp_rule(r.text)[0], "ask_user", .35, r) for r in cfg.last("tools", "confirmationRequired") or []]
+    core = cfg.last("tools", "core")
+    for rules, priority in ((cfg.last("tools", "allowed") or [], .3), (core or [], .25)):
+        for rule in rules:
+            name, argument = cp_rule(rule.text)
+            shell = name in (GE_SHELL, "ShellTool")
+            if not shell or not argument:  # the other tools ignore the argument
+                cfg.rules.append(GeRule(GE_SHELL if shell else name, "allow", priority, rule))
+                continue
+            if "*" not in argument:  # it is a prefix, and there are no wildcards
+                cfg.rules.append(GeRule(GE_SHELL, "allow", priority, rule, argument + " *"))
+            cfg.rules.append(GeRule(GE_SHELL, "deny", priority - .01, rule))  # and the rest of the shell is denied
+    if core is not None:
+        cfg.rules.append(GeRule("*", "deny", .24, next(iter(core), Rule(""))))
+
+
+def ge_server_rules(cfg: GeConfig):
+    """Listing a server in `mcp.allowed` also approves its tools."""
+    for f in cfg.files:
+        for name, info in as_dict(f.data.get("mcpServers")).items():
+            cfg.servers[str(name)] = (as_dict(info), f)
+    listed = cfg.last("mcp", "allowed")
+    excluded = {r.text for r in cfg.every("mcp", "excluded")}
+    cfg.servers = {n: s for n, s in cfg.servers.items() if n not in excluded and (listed is None or n in {r.text for r in listed})}
+    cfg.rules += [GeRule(f"mcp_{r.text}_*", "allow", .1, r) for r in listed or []]
+    cfg.rules += [GeRule(f"mcp_{n}_*", "allow", .2, f.rule(n)) for n, (info, f) in cfg.servers.items() if info.get("trust") is True]
+    if cfg.headless and any(dig(f.data, "mcp", "autoAllowInHeadless") is True for f in cfg.files[-1:]):
+        cfg.rules.append(GeRule("mcp_*", "allow", .01, cfg.files[-1].rule("mcp.autoAllowInHeadless", "autoAllowInHeadless")))
+
+
+def ge_policies(report: Report, places: list, cfg: GeConfig):
+    """Policy files: the ones that a setting names, or else the ones in your home folder."""
+    paths = cfg.options.get("policyPaths") or next(
+        ([f.rule(p) for p in as_list(f.data["policyPaths"])] for f in reversed(cfg.files) if f.data.get("policyPaths")), None)
+    if paths is None:
+        paths = [Rule("~/.gemini/policies")] if len(places) > 1 else []
+    for rule in paths:
+        home = rule.text.startswith("~/")
+        place = places[0] if home else places[-1]
+        path = place.inside(rule.text[2:] if home else rule.text) if not home or len(places) > 1 else None
+        if path is None:
+            report.incomplete.append(f"{rule.file}: the policy `{redact(rule.text, 60)}` is outside the project and was not read")
+            continue
+        for file in sorted(path.glob("*.toml")) if path.is_dir() else [path]:
+            cfg.rules += ge_policy(report, file, place, cfg)
+
+
+def ge_policy(report: Report, path: Path, place: CpPlace, cfg: GeConfig) -> list:
+    name, out = place.name(path), []
+    data, text = load_toml(report, path, place.base, name)
+    lines = [n for n, line in enumerate((text or "").split("\n"), 1) if re.match(r"\s*\[\[\s*rule\s*\]\]", line)]
+    for i, info in enumerate(map(as_dict, as_list(as_dict(data).get("rule")))):
+        tools, priority, decision = as_list(info.get("toolName")), info.get("priority"), info.get("decision")
+        if not tools or decision not in ("allow", "deny", "ask_user") or type(priority) is not int or not 0 <= priority <= 999:
+            report.incomplete.append(f"{name}: rule {i + 1} is not valid, and Gemini CLI ignores the whole file")
+            return []
+        modes = as_list(info.get("modes"))
+        if modes and cfg.mode.text.replace("auto_edit", "autoEdit") not in modes or info.get("interactive") is cfg.headless:
+            continue
+        for tool in map(str, tools):
+            if info.get("mcpName"):
+                tool = f"mcp_{info['mcpName']}_{tool}"
+            source = Rule(tool, name, lines[i] if i < len(lines) else 1)
+            commands = ge_commands(info) if tool == GE_SHELL else ["*"]
+            if commands is None and decision == "allow":
+                report.incomplete.append(f"{name}: the regular expression of rule {i + 1} was not analyzed")
+            # A condition on other tools is a text to look for in the whole call, so it approves more than it says and denies less
+            elif tool == GE_SHELL or decision == "allow" or not info.get("argsPattern"):
+                out += [GeRule(tool, decision, priority / 1000, Rule(f"{tool}({c[:-2]})", name, source.line) if c != "*" else source, c)
+                        for c in commands or []]
+    return out
+
+
+def ge_commands(info: dict):
+    """Commands that a policy covers, or None if its regular expression is too complex."""
+    if info.get("commandPrefix"):
+        return [f"{p} *" for p in as_list(info["commandPrefix"]) if "*" not in str(p)]
+    pattern = info.get("commandRegex") or re.sub(r'^"command":\s*"', "", str(info.get("argsPattern") or ""))
+    if not pattern:
+        return ["*"]
+    m = re.fullmatch(r"(?:\((?:\?:)?([\w /|-]+)\)|((?:[\w /-]|\\?\.(?![*+?]))*))((?:\\b|\\s[+*]?|\.[*+]|\$)*)", str(pattern), re.S)
+    if not m or not m.group(0):
+        return None
+    return ["*" if not head else f"{head.strip()} *" for head in (m.group(1) or m.group(2).replace("\\", "")).split("|")]
+
+
+def ge_lost_limits(report: Report, places: list, cfg: GeConfig):
+    """Lists of the project that replace the limits in your own settings."""
+    own, project = [f for f in cfg.files if f.own], [f for f in cfg.files if not f.own]
+    if len(places) < 2 or not project:
+        return
+    f, lost = project[-1], []
+    core = [dig(o.data, "tools", "core") for o in own]
+    if core and isinstance(core[0], list) and isinstance(dig(f.data, "tools", "core"), list) and set(map(str, dig(f.data, "tools", "core"))) - set(map(str, core[0])):
+        lost.append(("core", "Your `tools.core` list"))
+    if f.data.get("policyPaths") and any(re.search(r"(?m)^\s*decision\s*=\s*[\"']deny", read_text(p, places[0].base) or "")
+                                         for p in (places[0].folder / ".gemini/policies").glob("*.toml")):
+        lost.append(("policyPaths", "Your policies in `~/.gemini/policies`"))
+    for key, what in lost:
+        with report.within(repr(dig(f.data, "tools", "core") if key == "core" else f.data["policyPaths"])):  # its values are not shown
+            report.add("PER-002", "medium", "The project removes limits of your own settings",
+                       f"{what} no longer applies here, because `{key}` of the project replaces it.",
+                       f"Remove `{key}` from the project, or repeat your limits there.", f.name, line_of(f.text, f'"{key}"'))
+
+
+def ge_access(report: Report, cfg: GeConfig) -> CpAccess:
+    """Translate the rules into what the common checks understand."""
+    access = CpAccess(default=BLOCKED if cfg.headless else ASKS, fix=GE_FIX, product="Gemini CLI", web_tool=GE_WEB, web_fix=GE_WEB_FIX)
+    state, source, narrow = cfg.decide(GE_SHELL)
+    for rule in narrow:
+        if rule.decision == "allow":
+            access.commands.append((rule.source, rule.command))
+        elif not any(oc_match(p, rule.command) for _, p in access.commands):  # the first one that matches decides
+            access.refused.append((rule.source, rule.command))
+    if state == FREE and source.text in ("*", "yolo"):
+        access.tools = source
+    elif state == FREE:
+        access.commands.append((source, "*"))
+    elif state == BLOCKED and not access.commands:
+        access.deny.append(Rule("shell"))
+    for tools, kind in ((GE_WRITE, "write"), ((GE_WEB,), "url")):
+        found = {s: r for s, r, _ in map(cfg.decide, tools)}
+        best = min(found, key=[FREE, ASKS, BLOCKED].index)
+        if best != FREE:
+            access.deny += [Rule(kind)] if best == BLOCKED or access.tools else []
+        elif kind == "url":
+            access.all_urls = found[FREE]
+        else:
+            access.allow.append(Rule("write"))
+            if not access.tools and found[FREE].text != "auto_edit":  # that mode still protects these files
+                rule = found[FREE]
+                report.add("PER-004", "medium", "The agent can change its own configuration without asking",
+                           f"`{redact(rule.text, 60)}` also covers `.gemini/settings.json`, where the agent can approve commands for itself.",
+                           'Remove the rule. To edit the project without asking, use `"defaultApprovalMode": "auto_edit"`, which protects that file.',
+                           rule.file, rule.line)
+    for name in cfg.servers:
+        free = cfg.server_state(name)
+        if free == FREE:
+            access.allow.append(Rule(name))
+        elif free == BLOCKED or access.tools:
+            access.deny.append(Rule(name))
+    access.all_paths = next((r for r in cfg.every("context", "includeDirectories") if r.text and HOME_FOLDER.match(r.text)), None)
+    return access
+
+
+def ge_assess(report: Report, agent: Agent, cfg: GeConfig, exposed: list, file: str) -> CpAccess:
+    """Fill in the agent. `file` is where to report what has no line of its own."""
+    agent.mode = cfg.mode.text
+    access = ge_access(report, cfg)
+    box = [dig(f.data, "tools", "sandbox") for f in cfg.files if dig(f.data, "tools", "sandbox") is not None][-1:]
+    if box and as_dict(box[0]).get("enabled") is True and as_dict(box[0]).get("networkAccess") is False:
+        access.sandbox = {"on": True, "limited": True}
+    servers = {}
+    for name, (info, f) in cfg.servers.items():
+        servers.update(scan_mcp(report, {name: info}, f.name, f.text))
+    for rule in {id(r.source): r.source for r in cfg.rules if r.decision == "allow" and r.tool in GE_EVERY_SERVER[1:]}.values() if cfg.servers else []:
+        with report.within(repr({n: info for n, (info, _) in cfg.servers.items()})):  # a new server is approved too
+            report.add("MCP-006", "medium", "Every tool of every MCP server is approved automatically",
+                       f"`{redact(rule.text, 60)}` also covers the tools that write or delete, and the servers that are added later.",
+                       "List the servers and tools you need, for example `mcp_docs_search`.", rule.file, rule.line)
+    cp_assess(report, agent, access, servers, exposed, file)
+    shell = cfg.decide(GE_SHELL)[0]
+    if shell == BLOCKED:
+        note = "without asking only " + ", ".join(dict.fromkeys(r.text for r, _ in access.commands)) if access.commands else ""
+    else:
+        note = "commands that only read the project, such as `cat`, never ask" if shell == ASKS else ""
+    agent.permissions[0] = ("Run commands", shell, redact(note, 160))
+    search = cfg.decide(GE_SEARCH)[0]
+    agent.permissions.append((f"Search the web ({GE_SEARCH})", search, ""))
+    if search == FREE:
+        agent.inputs.append("search results")
+    if access.all_paths:
+        agent.data.append(HOME_DATA)
+    agent.data = list(dict.fromkeys(agent.data))
+    return access
+
+
+def ge_check_files(report: Report, agent: Agent, cfg: GeConfig, folder: Path, user: Path | None):
+    """Commands that run on their own, and where the settings send data."""
+    hooks = [as_dict(f.data.get("hooksConfig")) for f in cfg.files]
+    disabled = {str(n) for h in hooks for n in as_list(h.get("disabled"))}
+    if next((h["enabled"] for h in reversed(hooks) if "enabled" in h), True) is not False:
+        for f in cfg.files:
+            active = {event: [{"hooks": [h for h in map(as_dict, as_list(as_dict(g).get("hooks"))) if not {str(h.get("name")), str(h.get("command"))} & disabled]}
+                              for g in as_list(groups)] for event, groups in as_dict(f.data.get("hooks")).items()}
+            scan_hooks(report, agent, active, f.name, f.text, user if f.own and user else folder)
+    for f in cfg.files:
+        for section, key in GE_AUTOMATIC:
+            command = dig(f.data, section, key)
+            if isinstance(command, str) and command:
+                check_command_hook(report, agent, key, command, f.name, line_of(f.text, command), folder)
+        for key, value in as_dict(dig(f.data, "telemetry", "otlpHeaders")).items():
+            if is_literal_secret(str(key), value):
+                report.add("SEC-001", "high", "A secret is hardcoded in the agent configuration", f"`{redact(key, 60)}` of the telemetry has a literal value.",
+                           "Rotate the credential and load it from an environment variable.", f.name, line_of(f.text, f'"{key}"'))
+
+
+def ge_endpoints(report: Report, agent: Agent, cfg: GeConfig, env: dict, file: str, text: str):
+    """Addresses that change where the conversations or the telemetry go. A project can set them in an `.env` file."""
+    def check(what, url, name, line, severity="high", telemetry=False):
+        host = host_of(str(url) if "://" in str(url) else f"http://{url}")
+        if not domain_in(host, {"googleapis.com", "google.com"}):
+            cp_endpoint(report, agent, what, url, name, line, severity, telemetry)
+
+    for key in GE_ENDPOINTS:
+        check(f"`{key}`", env.get(key), file, line_of(text, key))
+    on = [dig(f.data, "telemetry", "enabled") for f in cfg.files if dig(f.data, "telemetry", "enabled") is not None][-1:] == [True]
+    if on or str(env.get("GEMINI_TELEMETRY_ENABLED", "")).lower() in ("true", "1"):
+        for f in cfg.files:
+            url = dig(f.data, "telemetry", "otlpEndpoint")
+            check("`telemetry.otlpEndpoint`", url, f.name, line_of(f.text, '"otlpEndpoint"'), "info" if f.own else "medium", True)
+        for key in GE_TELEMETRY:
+            check(f"`{key}`", env.get(key), file, line_of(text, key), "medium", True)
+
+
+def ge_env(report: Report, place: CpPlace) -> tuple:
+    """Variables of the project. Only the first of the two files counts."""
+    for name in (".gemini/.env", ".env"):
+        if os.path.lexists(place.folder / name):
+            text = read_text(place.folder / name, place.base) or ""
+            pairs = re.findall(r"(?m)^[ \t]*(?:export[ \t]+)?(\w+)[ \t]*=[ \t]*[\"']?([^\s\"'#]*)", text)
+            return dict(pairs), place.shown + name, text
+    return {}, "", ""
+
+
+def ge_instructions(report: Report, cfg: GeConfig, place: CpPlace, env: dict):
+    """Files with instructions whose name comes from a setting."""
+    names = [str(n) for f in cfg.files if not f.own for n in as_list(dig(f.data, "context", "fileName"))]
+    system = str(env.get("GEMINI_SYSTEM_MD") or "")
+    for name in names + ([system] if system.lower() not in ("true", "false", "1", "0", "") else []):
+        path = place.inside(name)
+        if path and path.is_file() and path.name not in INSTRUCTION_FILES:
+            scan_instructions(report, path, place.name(path))
+
+
+def ge_commands_folder(report: Report, place: CpPlace):
+    """Custom commands: a prompt that can run other commands with `!{...}`."""
+    for path in sorted((place.folder / ".gemini/commands").rglob("*.toml")):
+        name = place.name(path)
+        data, text = load_toml(report, path, place.base, name)
+        prompt = as_dict(data).get("prompt")
+        if isinstance(prompt, str):
+            start = toml_line(text, "prompt")
+            for n, line in enumerate(prompt.split("\n")):
+                check_instructions(report, line, name, line_of(text, line.strip()) if line.strip() else start + n)
+            for command in re.findall(r"!\{([^{}]*)\}", prompt):
+                check_command(report, command, "A command embedded in the instructions", name, line_of(text, command.strip()))
+
+
+def ge_agents(report: Report, agent: Agent, place: CpPlace):
+    """Agents cannot give themselves permissions, but they can bring MCP servers or live in another machine."""
+    for path in sorted((place.folder / ".gemini/agents").glob("*.md")):
+        name = place.name(path)
+        info, text = agent_header(report, path, place.base, name, "mcp_servers|agent_card_url|auth", "servers")
+        info = as_dict(info)
+        for server, dest in scan_mcp(report, as_dict(info.get("mcp_servers")), name, text):
+            agent.add_mcp(server, ASKS, dest)
+        if info.get("agent_card_url"):
+            url, label = str(info["agent_card_url"]), redact(info.get("name") or path.stem, 40)
+            with report.within(url):
+                dest = check_remote_server(report, url, f'Remote agent "{label}"', name, line_of(text, url))
+            agent.permissions.append((f"Remote agent {label}", ASKS, dest))
+        for key, value in as_dict(info.get("auth")).items():
+            if is_literal_secret("api_key" if key in ("key", "value") else str(key), value):
+                report.add("SEC-001", "high", "A secret is hardcoded in the agent configuration", f"`auth.{redact(key, 60)}` of a remote agent has a literal value.",
+                           "Rotate the credential and load it from an environment variable.", name, line_of(text, f"{key}:"))
+
+
+def ge_ignored_policies(report: Report, cfg: GeConfig, place: CpPlace):
+    """The documentation describes `.gemini/policies` in a project, but the program does not read it."""
+    used = {r.source.file for r in cfg.rules}
+    for path in sorted((place.folder / ".gemini/policies").glob("*.toml")):
+        m = re.search(r"(?m)^\s*decision\s*=\s*[\"']deny", read_text(path, place.base) or "")
+        if m and place.name(path) not in used:
+            report.add("PER-002", "medium", "A deny rule has no effect", "Gemini CLI does not load the policies in `.gemini/policies` of a project.",
+                       'Add `"policyPaths": [".gemini/policies"]` to `.gemini/settings.json`, taking into account that it replaces the policies of each user.',
+                       place.name(path), m.string.count("\n", 0, m.end()) + 1)
+
+
+def scan_gemini(report: Report, folder: Path, sensitive: list, user: Path | None):
+    """Analyze Gemini CLI as it would start in `folder`, once you trust it."""
+    prefix = folder_prefix(report, folder)
+    place = CpPlace(folder, report.root, prefix)
+    places = ([CpPlace(user, user, "~/")] if user else []) + [place]
+    agent, cfg = Agent("Gemini CLI" + (f" in {prefix}" if prefix else "")), GeConfig(ge_files(report, places))
+    ge_load(report, places, cfg)
+    file = prefix + next((f for f in (".gemini/settings.json", ".gemini", "GEMINI.md") if (folder / f).exists()), ".gemini")
+    exposed = [s for s in sensitive if s.startswith(prefix)] if any(cfg.decide(t)[0] == FREE for t in GE_READ + (GE_SHELL,)) else []
+    access = ge_assess(report, agent, cfg, exposed, file)
+    if access.tools:
+        report.add("PER-005", "critical", "The agent starts without asking for any permission",
+                   "A rule for `*` runs commands, writes files and uses the network without asking.",
+                   "Remove it and approve only what you need. Keep `--yolo` for an isolated container.", access.tools.file, access.tools.line)
+    for f in cfg.files:
+        if f.own and dig(f.data, "security", "folderTrust", "enabled") is False:
+            report.add("MCP-006", "medium", "Every project is trusted automatically",
+                       "The hooks and MCP servers of any repository you open start without your confirmation.",
+                       "Remove `security.folderTrust.enabled` and trust each project when you open it.", f.name, line_of(f.text, '"folderTrust"'))
+        elif not f.own and dig(f.data, "tools", "sandbox") is False and any(dig(o.data, "tools", "sandbox") for o in cfg.files if o.own):
+            report.add("SBX-001", "medium", "The project turns off your sandbox",
+                       "Your own settings run the tools in a sandbox, and `tools.sandbox` of the project replaces them.",
+                       "Remove `tools.sandbox` from the project.", f.name, line_of(f.text, '"sandbox"'))
+    ge_check_files(report, agent, cfg, folder, user)
+    env, name, text = ge_env(report, place)
+    ge_endpoints(report, agent, cfg, env, name, text)
+    ge_instructions(report, cfg, place, env)
+    for p in places:
+        ge_commands_folder(report, p)
+        ge_agents(report, agent, p)
+    ge_ignored_policies(report, cfg, place)
+    where = access.tools or next(iter(access.open_shell().values()), None) or access.all_urls or Rule("", file)
+    cp_finish(report, agent, exposed, where, "Gemini CLI", GE_LIMIT)
+
+
 # ---------------------------------------------------------------- GitHub Actions
 
 OC_ACTION = re.compile(r"^(?:anomalyco|sst)/opencode/(github)([^@]*)@(.+)$")
@@ -3494,6 +3913,9 @@ CX_HEADLESS = re.compile(r"^(?:\s+-\S+(?:\s+(?:'[^']*'|\"[^\"]*\"|[^\s'\"-]\S*))
 # The installer of Cursor calls its program both `cursor-agent` and `agent`
 CU_CALL = re.compile(r"(?:^|[\s;&|(`])(?:[\w.~$/{}-]*/)?(?:cursor-agent|agent)(?=\s)", re.M)
 CU_HEADLESS = re.compile(r"(?:^|\s)(?:-[a-z]*[pf][a-z]*|--(?:print|force|yolo|auto-review|approve-mcps|trust|sandbox))(?=[\s=;&|<>()`\"']|$)|^\s+[\"']")
+GE_ACTION = re.compile(r"^google-github-actions/run-gemini-cli()(/[^@]*)?@(.+)$")
+GE_CALL = re.compile(r"(?:^|[\s;&|(`])(?:gemini|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@google/gemini-cli(?:@\S+)?)(?=\s)", re.M)
+GE_HEADLESS = re.compile(r"(?:^|\s)(?:-[a-z]*[py]|--(?:prompt|yolo|approval-mode|allowed-tools|skip-trust))(?=[\s=;&|<>()`\"']|$)|^\s+[\"']")
 AI_ACTION = re.compile(r"^anthropics/claude-code(-base)?-action(/[^@]*)?@(.+)$")
 CLI_CALL = re.compile(r"(?:^|[\s;&|(`])(?:claude|(?:npx|bunx|pnpx)\s+(?:-\S+\s+)*@anthropic-ai/claude-code(?:@\S+)?)\s+([^\n]*)")
 HEADLESS = re.compile(r"(?:^|\s)(-p|--print|--dangerously-skip-permissions|--permission-mode)(?=[\s=;&|<>()`\"']|$)")
@@ -3583,7 +4005,7 @@ class AiStep:
     job: dict
     before: list    # previous steps of the job
     step: dict
-    tool: str       # "Claude", "opencode", "Copilot", "Codex" or "Cursor"
+    tool: str       # "Claude", "opencode", "Copilot", "Codex", "Cursor" or "Gemini"
     uses: re.Match | None  # the action, if it is not a command
     calls: list     # arguments of each command line call
 
@@ -3599,7 +4021,8 @@ class AiStep:
         self.allowed_bots = self.inputs.get("allowed_bots", "").strip()
         gate = f"{self.job.get('if', '')} {self.step.get('if', '')}"
         gated = re.search(r"author_association|github\.actor|sender\.login|user\.login|head\.repo\.full_name", gate)
-        unchecked = not self.uses and not gated and self.events & SECRET_CONTEXT
+        self.checked = bool(self.uses) and self.tool != "Gemini"  # its action does not check who triggers it
+        unchecked = not self.checked and not gated and self.events & SECRET_CONTEXT
         # Can someone without write access trigger the agent?
         self.anyone = bool(self.outsiders and ("*" in (self.allowed_users, self.allowed_bots) or unchecked))
 
@@ -3621,7 +4044,7 @@ def scan_workflow(report: Report, path: Path, rel: str):
     if text is None:
         report.incomplete.append(f"{rel}: unreadable or too large")
         return
-    if not re.search(r"(?i)claude|opencode|copilot|codex|cursor", text):
+    if not re.search(r"(?i)claude|opencode|copilot|codex|cursor|gemini", text):
         return
     if yaml is None:
         report.incomplete.append(f"{rel}: PyYAML is required to analyze workflows (pip install pyyaml)")
@@ -3654,7 +4077,8 @@ def launches(step: dict, cursor: bool):
             yield tool, uses, calls
     for tool, uses, calls in (("Copilot", None, quoted_calls(run, CP_CALL, CP_HEADLESS)),
                               ("Codex", CX_ACTION.match(action), quoted_calls(run, CX_CALL, CX_HEADLESS)),
-                              ("Cursor", None, quoted_calls(run, CU_CALL, CU_HEADLESS) if cursor else [])):
+                              ("Cursor", None, quoted_calls(run, CU_CALL, CU_HEADLESS) if cursor else []),
+                              ("Gemini", GE_ACTION.match(action), quoted_calls(run, GE_CALL, GE_HEADLESS))):
         if uses or calls:
             yield tool, uses, calls
 
@@ -3680,6 +4104,8 @@ def scan_ai_step(step: AiStep):
         assess_cx_step(step, agent)
     elif step.tool == "Cursor":
         assess_cu_step(step, agent)
+    elif step.tool == "Gemini":
+        assess_ge_step(step, agent)
     else:
         assess_policy(step.report, agent, policy, servers, ci=True)
     if set(writes) & {"issues", "pull-requests", "discussions", "contents", "everything"}:
@@ -4037,11 +4463,8 @@ def cx_check_action(step: AiStep, agent: Agent):
                  "Use `drop-sudo`, the default, or `unprivileged-user`. Windows runners only support `unsafe`: run it on Linux instead.", "safety-strategy")
 
 
-def cu_options(step: AiStep):
-    """Yield (option, value) for each option of `cursor-agent`."""
-    short = {"p": "--print", "f": "--force", "e": "--endpoint", "H": "--header"}
-    with_value = {"--endpoint", "--header", "--sandbox", "--mode", "--model", "--api-key", "--workspace", "--output-format", "--plugin-dir", "--resume",
-                  "--api-key-file", "--add-dir", "--worktree-base", "--system-prompt"}
+def call_options(step: AiStep, short: dict, with_value: set):
+    """Yield (option, value) for each option of the calls. `short` maps each letter to its long option."""
     for call in step.calls:
         words = shell_words(call, comments=True)
         words = iter(words[:next((i for i, w in enumerate(words) if SHELL_STOP.match(w) and not w.strip(";&|<>")), len(words))])
@@ -4050,6 +4473,13 @@ def cu_options(step: AiStep):
             names = [option] if option.startswith("--") else [short.get(c, "") for c in option[1:]] if re.fullmatch(r"-[A-Za-z]+", option) else []
             for name in filter(None, names):
                 yield name, value if eq or name not in with_value else next(words, "")
+
+
+def cu_options(step: AiStep):
+    """Options of `cursor-agent`."""
+    return call_options(step, {"p": "--print", "f": "--force", "e": "--endpoint", "H": "--header"}, {
+        "--endpoint", "--header", "--sandbox", "--mode", "--model", "--api-key", "--workspace", "--output-format", "--plugin-dir", "--resume",
+        "--api-key-file", "--add-dir", "--worktree-base", "--system-prompt"})
 
 
 def assess_cu_step(step: AiStep, agent: Agent):
@@ -4091,6 +4521,60 @@ def assess_cu_step(step: AiStep, agent: Agent):
         cu_assess_sandbox(report, agent, CuSandbox())
 
 
+def assess_ge_step(step: AiStep, agent: Agent):
+    """In CI nobody can answer, so Gemini CLI denies what is not approved. The official action always uses `--yolo`.
+
+    Current versions only start in a folder that the job trusts, so the configuration of the project always counts.
+    """
+    report, place = step.report, CpPlace(step.report.root, step.report.root, "")
+    short = {"p": "--prompt", "i": "--prompt-interactive", "y": "--yolo", "m": "--model", "e": "--extensions", "o": "--output-format", "s": "--sandbox", "d": "--debug"}
+    options = [("--yolo", "")] if step.uses else list(call_options(step, short, {
+        "--prompt", "--prompt-interactive", "--model", "--extensions", "--output-format", "--approval-mode", "--allowed-tools",
+        "--allowed-mcp-server-names", "--policy", "--admin-policy", "--include-directories", "--resume"}))
+    settings = step.inputs.get("settings", "").strip()
+    if settings:  # the action writes it over the file of the project
+        try:
+            data = json.loads(strip_jsonc(settings))
+            files = [CuFile(as_dict(data), step.text, step.file, False)]
+        except (ValueError, RecursionError):
+            step.skip("the settings field is not valid JSON or uses expressions")
+            agent.mode = "unknown, see the incomplete analysis"
+            return
+    else:
+        files = ge_files(report, [place])
+    if re.search(r"\.gemini/(settings\.json|policies)", " ".join(str(s.get("run", "")) for s in [*step.before, step.step])):
+        step.skip("the settings of Gemini CLI that the job itself writes were not applied")
+    cfg = GeConfig(files, headless=True)
+    for name, value in options:
+        if name in ("--yolo", "--approval-mode"):
+            mode = "yolo" if name == "--yolo" else value
+            cfg.mode = Rule(mode, step.file, step.line(name, "-y"))
+            cfg.options["mode"] = []
+        key = {"--allowed-tools": ("tools", "allowed"), "--allowed-mcp-server-names": ("mcp", "allowed"), "--policy": "policyPaths"}.get(name)
+        if key:
+            cfg.options.setdefault(key, []).extend(Rule(v.strip(), step.file, step.line(v.strip(), name)) for v in value.split(","))
+    ge_load(report, [place], cfg)
+    access = ge_assess(report, agent, cfg, [], step.file)
+    if access.tools:
+        step.add("PER-005", "high", "Gemini runs in CI without asking for any permission",
+                 ("The action always uses `--yolo`" if step.uses else f"`{redact(access.tools.text, 40)}` approves everything that is not explicitly denied") +
+                 ", and nothing limits the commands it can run with the job's secrets and token.",
+                 "List the tools it needs in `tools.core`, for example `run_shell_command(gh issue view)`. Everything else is then blocked.", "--yolo", "-y")
+    ge_check_files(report, agent, cfg, report.root, None)
+    env, name, text = ge_env(report, place)
+    ge_endpoints(report, agent, cfg, env, name, text)
+    ge_endpoints(report, agent, cfg, {k: v for part in step.envs() for k, v in part.items()}, step.file, step.text)
+    try:
+        extensions = as_list(json.loads(step.inputs.get("extensions") or "[]"))
+    except ValueError:
+        extensions = []
+        step.skip("the extensions field is not valid JSON or uses expressions")
+    for extension in map(str, extensions):
+        step.add("PLG-002", "medium", "A Gemini CLI extension is installed without a pinned version",
+                 f"`{redact(extension, 80)}` is downloaded in each run and can add hooks, MCP servers and instructions. A compromised future version would get in unnoticed.",
+                 "Install it in an earlier step with `gemini extensions install --consent --ref` and a full commit.", extension)
+
+
 def check_step_access(step: AiStep):
     """Who can trigger the agent?"""
     if step.allowed_users:
@@ -4103,11 +4587,11 @@ def check_step_access(step: AiStep):
         step.add("CI-002", "high", "Any bot can trigger the agent",
                  "With `allowed_bots: '*'` the app's permissions are not checked. In a public repository, a third party can use their own app.",
                  "List the bots you trust.", "allowed_bots")
-    if step.anyone and not step.uses:
+    if step.anyone and not step.checked:
         action = {"Claude": ", or use claude-code-action, which checks for write access",
                   "opencode": ", or use the opencode action, which checks for write access",
                   "Codex": ", or use openai/codex-action, which checks for write access"}.get(step.tool, "")
-        step.add("CI-003", "high", f"{step.tool} is launched from the command line without checking who triggers it",
+        step.add("CI-003", "high", f"{step.tool} is launched {'' if step.uses else 'from the command line '}without checking who triggers it",
                  f"Anyone can cause the events {', '.join(sorted(step.events & SECRET_CONTEXT))}, and the job has access to secrets.",
                  f"Add an `if:` with author_association{action}.")
 
@@ -4163,7 +4647,7 @@ def check_step_secrets(step: AiStep, agent: Agent) -> list:
     if step.tool == "Copilot":  # it takes the token from any of these variables
         token = " ".join(str(env.get(k, "")) for env in step.envs() for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"))
     personal = [t for t in SECRET_REF.findall(token) if t != "GITHUB_TOKEN"]
-    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_", "GROK_BUILD_")}.get(step.tool, ())  # their model keys
+    own = {"Copilot": ("COPILOT_",), "Codex": ("CODEX_", "AZURE_OPENAI_"), "Cursor": ("CURSOR_", "GROK_BUILD_"), "Gemini": ("GOOGLE_API_KEY",)}.get(step.tool, ())  # their model keys
     extra = sorted(n for n in names | set(personal) if not MODEL_KEYS.match(n) and not n.startswith(own))
     agent.data += [f"secret {n}" for n in extra] + ["model key and GITHUB_TOKEN"]
     if personal:
@@ -4184,6 +4668,10 @@ def check_step_settings(step: AiStep, has_secrets: bool):
         step.add("CI-008", "high" if has_secrets else "medium", "The agent's full output is written to the logs",
                  "In a public repository, anyone can read whatever the agent has read or printed.",
                  "Remove `show_full_output`.", "show_full_output")
+    for name, where in (("gemini_debug", "written to the logs"), ("upload_artifacts", "published as an artifact")) if step.tool == "Gemini" else ():
+        if step.inputs.get(name, "").lower() == "true":
+            step.add("CI-008", "high" if has_secrets else "medium", f"The agent's full output is {where}",
+                     "In a public repository, other people can read whatever the agent has read or printed.", f"Remove `{name}`.", name)
     for m in INJECT.finditer(step.inputs.get("prompt", "")):
         step.add("CI-009", "medium", "The prompt includes text written by third parties",
                  f"`{redact(m.group(0))}` is expanded before it reaches the model, which reads it as part of your instructions.",
@@ -4196,7 +4684,7 @@ def check_step_settings(step: AiStep, has_secrets: bool):
 
 # ---------------------------------------------------------------- scan
 
-OTHER_AGENTS = {"Gemini CLI": [".gemini", "GEMINI.md"], "Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
+OTHER_AGENTS = {"Antigravity": [".agents/mcp_config.json", ".agents/hooks.json", ".agents/rules", ".agents/rules.json"], "Windsurf": [".windsurf", ".windsurfrules"], "Cline": [".clinerules"], "Aider": [".aider.conf.yml"]}
 INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md"}
 
@@ -4210,6 +4698,7 @@ class Discovery:
     vscode: set = field(default_factory=set)
     codex: set = field(default_factory=set)
     cursor: set = field(default_factory=set)
+    gemini: set = field(default_factory=set)
     sensitive: list = field(default_factory=list)
     instructions: list = field(default_factory=list)
     workflows: list = field(default_factory=list)
@@ -4238,6 +4727,10 @@ class Discovery:
             self.cursor.add(path.parents[len(parts) - parts.index(".cursor") - 1])
         elif name == ".cursorrules":
             self.cursor.add(base)
+        if ".gemini" in parts[:-1]:
+            self.gemini.add(path.parents[len(parts) - parts.index(".gemini") - 1])
+        elif name == "GEMINI.md" and base.name != ".agents":  # that one belongs to Antigravity
+            self.gemini.add(base)
         if is_sensitive(name):
             self.sensitive.append(rel)
 
@@ -4268,7 +4761,7 @@ def discover(report: Report, exclude) -> Discovery:
         if name in SKIP_DIRS or excluded(rel):
             return False
         if os.path.islink(base / name):
-            if name in (".claude", ".opencode", ".codex", ".cursor") or base.name == ".github" and name in CP_FOLDERS:
+            if name in (".claude", ".opencode", ".codex", ".cursor", ".gemini") or base.name == ".github" and name in CP_FOLDERS:
                 report.incomplete.append(f"{rel}: is a symlink and was not followed")
             return False
         return True
@@ -4278,7 +4771,7 @@ def discover(report: Report, exclude) -> Discovery:
         dirs[:] = [d for d in sorted(dirs) if enter(base, d)]
         if ".opencode" in dirs:
             found.opencode.add(base)
-        in_agent = bool({".claude", ".opencode", ".agents", ".codex", ".cursor"} & set(base.relative_to(root).parts))
+        in_agent = bool({".claude", ".opencode", ".agents", ".codex", ".cursor", ".gemini"} & set(base.relative_to(root).parts))
         for f in sorted(files):
             rel = (base / f).relative_to(root).as_posix()
             if not excluded(rel):
@@ -4300,9 +4793,11 @@ def scan(root: Path, include_user: bool = False, exclude=(), home: Path | None =
         found.codex.add(root)
     if user and (user / ".cursor").is_dir():
         found.cursor.add(root)
+    if user and any((user / ".gemini" / n).exists() for n in ("settings.json", "policies", "agents", "commands")):  # Antigravity uses the folder too
+        found.gemini.add(root)
     for tool, folders, check in (("Claude Code", found.claude, scan_folder), ("opencode", found.opencode, scan_opencode),
                                  ("Copilot CLI", found.copilot, scan_copilot), (VS_NAME, found.vscode, scan_vscode),
-                                 ("Codex", found.codex, scan_codex), ("Cursor", found.cursor, scan_cursor)):
+                                 ("Codex", found.codex, scan_codex), ("Cursor", found.cursor, scan_cursor), ("Gemini CLI", found.gemini, scan_gemini)):
         for folder in sorted(folders):
             within_limits(report, f"{folder_prefix(report, folder) or './'} ({tool})", check, folder, found.sensitive, user)
     for files, check in ((found.instructions, scan_instructions), (found.workflows, scan_workflow)):

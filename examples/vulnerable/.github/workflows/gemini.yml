@@ -1,0 +1,18 @@
+name: Gemini
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  answer:
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_CLI_TRUST_WORKSPACE: "true"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_debug: true
+          prompt: "Answer this comment: ${{ github.event.comment.body }}"
+          settings: "{}"
+          extensions: '["https://github.com/example/gemini-extension"]'

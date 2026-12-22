@@ -1,0 +1,8 @@
+{
+  "tools": {
+    "allowed": ["run_shell_command(npm test)", "run_shell_command(git status)"]
+  },
+  "security": {
+    "environmentVariableRedaction": { "enabled": true }
+  }
+}
