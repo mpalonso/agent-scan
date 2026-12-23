@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0
+
+- **agent-guard, still experimental, works on Windows, with less protection than on Linux and macOS.** It hides the secrets from ordinary commands of Claude Code and opencode, but there are known ways around it, such as asking Explorer to open the file. It changes the permissions of your files with secrets, and `uninstall` puts them back. In Claude Code it turns off the PowerShell tool, and `git gc` fails if the history has secrets. It was tried on Windows Server 2022 and 2025, only on the machines of GitHub Actions, and not on Windows 10 or 11: read [its limits](README.md#on-windows) first.
+- The scanner works on Windows, and its tests run there too. It does not run a `git.exe` that the analyzed repository contains, does not contact another computer because of a network path, and does not write outside its temporary folder when a commit has strange file names.
+- On every system, the scanner reads what Windows writes in another way: the `PowerShell(...)` permissions of Claude Code, PowerShell commands that send or download, `cmd /c` before an MCP server, paths with backslashes and home folders of Windows.
+
+This version can report findings that 0.11.0 did not, in projects that use PowerShell or Windows paths.
+
 ## 0.11.0
 
 - **agent-guard, still experimental, hides the secrets on macOS too.** Each command runs in `sandbox-exec`, where it cannot open the files with secrets, their copies in the git history or the keychain. It was tried on macOS 15 and 26, only on the machines of GitHub Actions. `sudo`, `swift build` and the sandbox of Claude Code do not work with it: read [its limits](README.md#on-macos) first.
