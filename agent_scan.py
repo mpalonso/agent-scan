@@ -1979,10 +1979,18 @@ def agent_header(report: Report, path: Path, base: Path, rel: str, keys: str, wh
         return None, text
 
 
+def files_in(folder: Path, pattern: str) -> list:
+    """What the folder contains. Before Python 3.12, `rglob` fails if the folder is inside one that cannot be read."""
+    try:
+        return sorted(folder.rglob(pattern))
+    except PermissionError:
+        return []
+
+
 def oc_load_agents(report: Report, cfg: OcConfig, path: Path, base: Path, name: str):
     """Agents defined in Markdown files."""
     for sub in ("agent", "agents", "mode", "modes"):
-        for f in sorted((path / sub).rglob("*.md")):
+        for f in files_in(path / sub, "*.md"):
             rel = f"{name}/{f.relative_to(path).as_posix()}"
             info, text = agent_header(report, f, base, rel, "permissions?|tools|disabled?", "permissions")
             if info is None:
@@ -1993,7 +2001,7 @@ def oc_load_agents(report: Report, cfg: OcConfig, path: Path, base: Path, name: 
 def oc_check_code(report: Report, path: Path, base: Path, name: str):
     """Plugins and custom tools that opencode loads from a folder on its own."""
     for sub, what in (("plugin", "plugin"), ("plugins", "plugin"), ("tool", "custom tool"), ("tools", "custom tool")):
-        for f in sorted((path / sub).rglob("*")):
+        for f in files_in(path / sub, "*"):
             if f.suffix not in (".js", ".ts", ".mjs", ".cjs", ".mts", ".jsx", ".tsx") or "node_modules" in f.parts:
                 continue
             rel = f"{name}/{f.relative_to(path).as_posix()}"
