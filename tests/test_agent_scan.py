@@ -2603,7 +2603,7 @@ class NewSince(Base):
             self.assertEqual(e.exception.code, 2)
         with self.assertRaises(SystemExit):
             self.cli("--new-since=HEAD", "--include-user")
-        shutil.rmtree(self.dir / ".git")
+        (self.dir / ".git").rename(self.dir.parent / "gone")
         with self.assertRaises(a.NoCommit):
             self.new()
 
