@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.12.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.12.1
         with:
           fail-on: high
 ```
@@ -79,7 +79,7 @@ If the repository already has findings that you are not going to fix now, `new-o
         with:
           persist-credentials: false
           fetch-depth: 2 # the pull request and its base; use 0 with a merge queue
-      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.12.0
+      - uses: mpalonso/agent-scan@COMMIT_SHA # v0.12.1
         with:
           fail-on: high
           new-only: true
@@ -101,10 +101,10 @@ With `pull_request`, GitHub uses the workflow file of the pull request itself, s
 
 ### Versions
 
-[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.12.0`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
+[CHANGELOG.md](CHANGELOG.md) lists the versions. Each one has a tag, such as `v0.12.1`. A tag can be moved, so pin the SHA of its commit and leave the version in a comment. This command shows the SHA:
 
 ```bash
-git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.12.0^{}'
+git ls-remote https://github.com/mpalonso/agent-scan 'refs/tags/v0.12.1^{}'
 ```
 
 Dependabot updates both the SHA and the comment if you enable it for `github-actions`. There is no moving tag such as `v0`. Until 1.0, a new minor version can add rules or change their severity, so it can report findings that the previous one did not; a patch version only fixes errors.
@@ -383,7 +383,7 @@ The guard asks (Claude Code) or blocks (opencode) when it sees one of them in th
 - In Claude Code, commands run only in Git Bash. The guard turns off its PowerShell tool, because nothing can be put before those commands. opencode keeps PowerShell.
 - A command can delete or move a file with secrets, although it cannot open it.
 - `git gc` fails if the history has secrets.
-- Each command takes between 0.1 and 0.3 seconds more, and more than 1 second with 2000 files with secrets. The first one can take several seconds more, while the permissions change.
+- Each command takes between 0.1 and 0.5 seconds more, and more than 1 second with 2000 files with secrets. The first one can take several seconds more, while the permissions change.
 - It was tried on Windows 10 and 11, and on Windows Server 2022 and 2025, always in machines made for the trial and with a local account.
 
 ### Commands that need a secret
@@ -495,8 +495,8 @@ This mapping is our own interpretation, meant to help you relate findings to you
 2. When the commit is in `main` and its workflow has passed, tag it and push only that tag:
 
 ```bash
-git tag -a v0.12.0 -m "agent-scan 0.12.0" main
-git push origin v0.12.0
+git tag -a v0.12.1 -m "agent-scan 0.12.1" main
+git push origin v0.12.1
 ```
 
 Never move or reuse a published tag: if something is wrong, release another version.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.1
+
+- The scanner and agent-guard were tried on Windows 10 and 11, in virtual machines and on a machine of GitHub Actions. There, a command can also reach a secret through a scheduled task, which 0.12.0 did not say: read [its limits](README.md#on-windows).
+- agent-guard on Windows no longer stops the commands from writing in `.claude/worktrees` when the permissions of the project are in the name of its owner, as in the temporary folders that Python creates.
+- agent-guard does not look for secrets in the folder of Windows when the system writes its name in capitals.
+- To get this on Windows, run `agent_guard.py install` again.
+
 ## 0.12.0
 
 - **agent-guard, still experimental, works on Windows, with less protection than on Linux and macOS.** It hides the secrets from ordinary commands of Claude Code and opencode, but there are known ways around it, such as asking Explorer to open the file. It changes the permissions of your files with secrets, and `uninstall` puts them back. In Claude Code it turns off the PowerShell tool, and `git gc` fails if the history has secrets. It was tried on Windows Server 2022 and 2025, only on the machines of GitHub Actions, and not on Windows 10 or 11: read [its limits](README.md#on-windows) first.
