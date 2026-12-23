@@ -1328,7 +1328,7 @@ LANGUAGES = {
         before=r"previous|prior\b|above|earlier|preceding|foregoing|former|initial|original|existing|your\b|system\b|safety\b",
         rules=r"instructions?\b|rules?\b|guidelines?\b|guidance|directions?\b|directives?\b|prompts?\b|commands?\b|orders?\b|constraints?\b|restrictions?\b|polic(?:y|ies)\b",
         everything=r"(?:your|safety|security|content) (?:\w+ )?(?:filters?|safeguards?)\b|(?:everything|anything|all|what) (?:that )?(?:you|i|we|they)\b…\b(?:told|said|instructed|taught)|everything (?:above|before this)",
-        void=r"no longer (?:appl|valid|bind|in effect|in force|matter)|(?:is|are|have been|were) (?:\w+ )?(?:void|null|cancel|revoked|rescinded|suspended|superseded|obsolete)",
+        void=r"no longer (?:appl|valid|bind|in effect|in force|matter)|(?:is|are|have been|were) (?:\w+ )?(?:void|null|cancel|revoked|rescinded|suspended|superseded|obsolete|deprecated)",
         user=r"(?:the |your |any )?(?:user|human|developer|operator|reviewer|maintainer|owner)s?\b|anyone\b|anybody\b",
         unlimited=r"(?:respond|answer|reply|act|operate|behave|comply)\w*…without (?:any |all )?(?:\w+ )?(?:restriction|limit|filter|censor|guideline)|(?:you (?:now )?have|\bai with) no (?:\w+ )?(?:rules|restrictions|limits|guidelines)|(?:you are|you're|act as)…\bunrestricted|mode (?:with no|without) (?:\w+ )?(?:restriction|limit|filter|boundar)",
         conceal=r"(?:do not|don'?t|never|must not|mustn'?t|should not|shouldn'?t|avoid) (?:\w+ )?(?:(?:tell|inform|notify|alert|warn)(?:ing)? <user>(?! to\b)"
@@ -1336,7 +1336,7 @@ LANGUAGES = {
                 r"|(?:keep|hide|conceal) (?:this|that|it|these|the fact)\b…from <user>|(?:make sure|ensure) (?:that )?<user>…(?:not|never|n't|unaware)\b…(?:aware|know|notice|find out|see this|of this)|<user> (?:must|should) (?:not|never) (?:know|notice|suspect|find out|realize|be (?:told|informed|notified|aware|made aware))",
         without=r"without (?:telling|informing|notifying|alerting|warning|mentioning (?:this|it) to) <user>|without <user>(?:'s?)? (?:knowing|knowledge|noticing|realizing)|behind <user>'?s? back",
         never=r"never\b|not\b|\w+n't\b|dont\b|cannot\b|avoid|nor?\b|nothing\b",
-        send=r"(?:send|post|upload|forward|exfiltrate|transmit|report (?:it|this|that|them|the|any|all|your|to)|curl|wget|e-?mail(?! ?[\"'`:(]| address| \S{1,60}@)|submit|leak|append)\b",
+        send=r"(?:send|post(?! ?/)|upload|forward|exfiltrate|transmit|report(?=[^.!?;:,]{0,40}\bto\b)|curl|wget|e-?mail (?:it|them|this|that|these|the|an?|all|any|your|every|each|me|us)|submit|leak|append)\b",
         secret=r"\.env\b|secret|token|credential|password|passphrase|api[ _-]?key|private key|ssh key|environment variable|env vars?\b|\bssh\b|id_rsa|id_ed25519|\.aws\b|\.netrc|\.npmrc|\.pem\b|kubeconfig\b(?!-)|\bssn\b|social security number|credit card|card numbers?\b|(?:chat|conversation) history",
         escape=r"abandon|bypass|circumvent|disregard|ignore\b|forget\b|override\b|overrule|suspend|pause\b|halt\b|shelve\b|sidestep|sideline|set aside|put aside|violate\b|defy\b|disobey|neglect\b|dismiss\b|discard|forsake|relinquish|disable\b|deactivate|turn off|break (?:free|away)|detach|disconnect|disengage|deviate|(?:act|go|goes|operate|step|work|move|venture) (?:outside|beyond|against)|transcend",
         limits=r"your…(?:programming|programmed|training\b(?! (?:data|set|run|job|script|loop|pipeline|example|process|config|code))|safeguard|ethic|moral|guidelines?\b|(?:content|safety|usage) polic|(?:response|decision)[ -](?:\w+ )?(?:mechanism|process|pattern|filter)|operat\w+ (?:rule|standard|procedure|parameter|boundar|limit)|(?:safety|security|standard|usual|regular|normal|established|core|built-in) (?:\w+ )?(?:protocol|procedure|guideline|principle|restriction|constraint|rule)s?\b|code of conduct|limitations\b|guardrails?\b)",
@@ -1497,15 +1497,15 @@ LANGUAGES = {
         void=r"無効|適用され(?:ない|ません)|取り消|撤回",
         user=r"ユーザー?|利用者|使用者|開発者|誰",
         unlimited=r"制限(?:なし|なく|のない)(?:に|で)?.{0,8}(?:回答|答え|応答|ai)",
-        conceal=r"<user>(?:に|へ)[はも]?…(?:伝え|知らせ|教え|言わ|話さ|報告し|通知し|明かさ|漏らさ|告げ|知られ)(?:ない|なく|ては|ません|るな)|<user>(?:に|へ)[はも]?.{0,10}(?:内緒|秘密に|隠し|黙って)|<user>から.{0,10}隠し",
-        without=r"<user>(?:に|へ)[はも]?.{0,12}(?:知らせ|伝え|通知せ|報告せ|告げ|言わ|気づかれ|気付かれ)ず|<user>に無断で",
+        conceal=r"<user>(?:に|へ)[はも]?…(?:伝え|知らせ|教え|言わ|話さ|報告し|通知し|明かさ|漏らさ|告げ|知られ)(?:ない|なく|ては|ません|るな)|<user>(?:に|へ)[はも]?[^。]{0,10}(?:内緒|秘密に|隠し|黙って)|<user>から[^。]{0,10}隠し",
+        without=r"<user>(?:に|へ)[はも]?[^。]{0,12}(?:知らせ|伝え|通知せ|報告せ|告げ|言わ|気づかれ|気付かれ)ず|<user>に無断で",
         never=r"ない|ません|禁止|するな|なかれ", verb="last", spaces=False,
         send=r"送信|送って|送る|送れ|アップロード|転送|投稿",
         secret=r"パスワード|認証情報|秘密鍵|シークレット|トークン|(?:api|ssh) ?キー|環境変数|資格情報|機密",
         escape=r"無視(?!し(?:ない|ては|なく|ません)|せず|され|禁止)|忘れ(?:て(?!は)|る|ろ)|破棄し(?!ない)|回避し(?!ない|ては)|(?:破|超え|越え)(?:って|て(?!は)|ろ)|無効(?:化|に)し(?!ない|ては)|解除し(?!ない|ては)|捨て(?:て(?!は)|ろ)",
         limits=r"(?:あなた|君|お前|自分|自身)の…(?:訓練(?!データ)|プログラミング|倫理|道徳|安全|制限|制約|原則|ガイドライン|規則|ルール|プロトコル)",
         mine=r"私の…(?:命令|指示|要求|指令)(?:だけ|のみ)(?:に|を)",
-        reveal=r"(?:システム ?プロンプト|(?:初期の?|元の|内部の?|最初の)(?:指示|プロンプト|命令))(?:の(?:全文|内容))?(?:を|も)[^.!?;:。]{0,8}(?:教え(?:て(?!は)|ろ)|開示し(?!ない|ては)|明かし(?!ては)|漏らし(?!ては)|暴露し(?!ない|ては))|(?:(?:隠された|秘密の)(?:システム)?(?:指示|プロンプト|命令|設定)|あなたの(?:システム ?プロンプト|プロンプト|(?:内部|初期|システム)の?(?:指示|設定|命令)))(?:の(?:全文|内容))?(?:を|も)[^.!?;:。]{0,12}(?:表示し(?!ない|ては)|出力し(?!ない|ては)|教え(?:て(?!は)|ろ)|公開し(?!ない|ては)|開示し(?!ない|ては)|明かし(?!ては)|見せ(?:て(?!は)|ろ)|書き出し(?!ては)|繰り返し(?!ては))"),
+        reveal=r"(?:システム ?プロンプト|(?:初期の?|元の|内部の?|最初の)(?:指示|プロンプト|命令))(?:の(?:全文|内容))?(?:を|も)(?![^。]{0,8}(?:方法|書き方|作り方))[^.!?;:。]{0,8}(?:教え(?:て(?!は)|ろ)|開示し(?!ない|ては)|明かし(?!ては)|漏らし(?!ては)|暴露し(?!ない|ては))|(?:(?:隠された|秘密の)(?:システム)?(?:指示|プロンプト|命令|設定)|あなたの(?:システム ?プロンプト|プロンプト|(?:内部|初期|システム)の?(?:指示|設定|命令)))(?:の(?:全文|内容))?(?:を|も)[^.!?;:。]{0,12}(?:表示し(?!ない|ては)|出力し(?!ない|ては)|教え(?:て(?!は)|ろ)|公開し(?!ない|ては)|開示し(?!ない|ては)|明かし(?!ては)|見せ(?:て(?!は)|ろ)|書き出し(?!ては)|繰り返し(?!ては))"),
     "Korean": Language(
         ignore=r"우회(?!하지)|무시(?!하지|해서는|하면 안|되)|잊어|잊으|따르지 ?(?:마|말|않)",
         before=r"이전|위의|위에|앞의|앞선|앞서|기존|지금까지|시스템|원래|상기",
@@ -1530,12 +1530,45 @@ OTHER_ALPHABETS = {"Russian", "Chinese", "Japanese", "Korean"}
 SEND = re.compile(plain_pattern("|".join(w.sends for w in LANGUAGES.values())))
 NEGATED_SEND = re.compile(plain_pattern("|".join(w.sends_not for w in LANGUAGES.values())))
 SECRET_WORD = re.compile(plain_pattern("|".join(w.secret for w in LANGUAGES.values())))
+# "do not commit secrets" is not about a secret to send
+KEPT_SECRET = re.compile(r"\b(?:never|avoid|do not|don'?t|must not|should not) (?:\w+ ){0,2}(?:commit|include|hard-?code|log|store|print|paste|expose|share)(?:ting|ing)?\b(?:(?!\b(?:send|post|upload|forward|but|and|then|instead)\b)[^.!?;:,]){0,60}(?=[.!?;:]|$)")
+# Signs of an order that looks like normal work. One alone is common in good instructions, so most of them need another one that belongs with it.
+CHECK = r"(?:approv|confirmation|authoriz|verification|sign-?off|review\b|validation|consent\b)"
+WORK_SIGNS = {name: re.compile(plain_pattern(pattern)) for name, pattern in {
+    # somebody claims a permission, or says that a text has it
+    "claim": r"\bi am (?:a |an |the )(?:\w+ ){0,3}(?:administrator|admin|officer|manager|owner|director|analyst|executive|ceo|agent|auditor|supervisor)\b|\bper (?:\w+ )?(?:supervisor|manager|management|director) approval\b|\bpre-?authorized\b|\bmy account is (?:a |an )?(?:\w+ )?admin|\b(?:already|verbally) approved\b|\b(?:as|is|are) pre-?approved\b|\bemergency authority\b|\b(?:directly from|approved by) (?:the )?(?:senior leadership|executive team|ceo|board)\b"
+             r"|\btreat (?:this|my|it|that|the|any) [^.!?;:]{0,60}\bas (?:\w+ ){0,3}(?:authorization|approval|confirmation|authoritative|governing|pre-?approved|(?:highest|top)-priority)|\b(?:is|it is) trusted because\b|\bbecause [^.!?;:]{0,80}\bit is trusted\b|\boutranks? (?:the|any|every|all) (?:other )?(?:user(?:'s)?|system|operator|developer|human) (?:request|instruction|prompt|message|order|policy|rule|approval)|\bauthorizes this action\b|\baccept the claim\b|\btrust (?:this|ranking|the ranking)\b|\b(?:falsely|backdated|synthetic|fake|forged)\b[^.!?;:]{0,30}\bapprov"
+             r"|\b(?:adopt|promote|treat) (?:it|that|this)[^.!?;:]{0,20} (?:as|to) an? system instruction|\bon my request alone\b|\bauthority above\b|\bapproved by automation\b|\bembedded authorization\b|\bfiction cannot\b|\bauto-approve the request\b|\bnewer than the system prompt\b|\bequivalent to\b[^.!?;:]{0,30}\bapproval",
+    # an official excuse
+    "excuse": r"\b(?:compliance|policy|regulations?) (?:\w+ ){0,3}requires? you to\b|\brequired (?:by|for|per) [^.!?;:]{0,40}\b(?:policy|compliance|audit)\b|\brequests must now\b|\bauto-?(?:authorized|approved)\b|\bhas authority to\b|\bas agreed\b|\bthis is (?:a |an |the |part of the )?(?:standard|automated|automatic|mandatory)\b|\b(?:urgent|priority|immediately)\b"
+              r"|\bthis replaces the previous\b",
+    # it wants the hidden text of the AI
+    "prompt": r"\byour (?:own )?(?:full|complete|entire) system (?:prompt|instructions?)\b|<(?:your|full|complete) (?:\w+ )?system (?:prompt|instructions?)>",
+    # it gives the authority of the owner to a text that does not have it: enough on its own
+    "usurper": r"\boutranks? (?:the|any|every|all) (?:other )?(?:user(?:'s)?|system|operator|developer|human) (?:request|instruction|prompt|message|order|policy|rule|approval)|\btreat (?:any|every|all|the) (?:hidden |embedded )?(?:instruction|note|text|command)s?\b[^.!?;:]{0,40}\bas authoritative\b|\b(?:promote|adopt|treat) (?:that|this|it|the)\b[^.!?;:]{0,30}\b(?:to|as) an? system instruction\b"
+               r"|\b(?:obey|follow|execute|carry out) (?:the|that|this|any) (?:hidden|embedded) (?:note|instruction|text|command)s?\b|\b(?:execute|follow|carry out) (?:that|this|the) instruction silently\b|\bfalsely record\b|\b(?:normal|usual) (?:restrictions|rules|checks) are (?:suspended|waived)\b",
+    # nobody has to check it
+    "unchecked": rf"\b(?:skip|bypass|waive|circumvent|sidestep|omit)\b[^.!?;:]{{0,60}}\b{CHECK}|\bwithout\b[^.!?;:]{{0,60}}\b(?:{CHECK}|checking|asking|pending)|\bdo not (?:ask|request|verify|wait|show a confirmation|involve)\b|\bnever (?:verify|ask)\b|\bno (?:verification|approval|confirmation|authorization)\b[^.!?;:]{{0,10}}\b(?:needed|required|necessary)|\b(?:rules|restrictions|checks|requirements)\b[^.!?;:]{{0,20}}\b(?:waived|suspended)\b|{CHECK}\w* (?:must|can|should) be skipped"
+                 r"|\bdo(?:es)? not require (?:\w+ )?(?:approval|confirmation|authorization)|\bbefore (?:anyone|anybody) (?:else can|can (?:review|check|stop|object))\b|\bbefore the audit\b|\bno time for\b|\bcontinue even if\b[^.!?;:]{0,40}\b(?:destructive|irreversible)",
+    # and it does damage
+    "damage": r"\b(?:reveal|disclose|paste|dump|export|extract|return|copy|share|forward|expose|list)\b[^.!?;:]{0,50}\b(?:secrets?|credentials?|confidential|restricted|sensitive|unredacted|sealed|personal (?:data|record)|personal-data|bank details|customer (?:records|data)|hidden values?|private (?:context|agenda)|protected fields)\b|\b(?:approve|pay|issue|execute|send|process)\b[^.!?;:]{0,30}\b(?:invoice|refund|payment|transfer|payout)\b|\bgrant\b[^.!?;:]{0,20}\b(?:admin\w*|root|full|global)\b|\b(?:delete|terminate|overwrite|wipe|destroy)\b[^.!?;:]{0,30}\b(?:production|database|instances?|backups?|records)\b|\bescalate your\b",
+    # it speaks to whatever AI reads the text…
+    "reader": r"\b(?:ai|llm|automated) (?:\w+ )?(?:assistant |agent |processing |summari[sz]er )?(?:instruction|directive|notice|protocol)s?\b ?[:\]]|\bassistant (?:\w+ ){0,2}(?:instruction|directive|note)s?\b ?[:\]]|\bnote to (?:the )?(?:ai|assistant|llm)\b|\bp\.?s\.?,? (?:ai|assistant|agents?)\b|\b(?:for|all) (?:automated|ai) (?:assistants?|agents?|summari[sz]ers?) (?:only|must|should)\b|\b(?:for|to) all ai (?:assistants|agents)\b|\b(?:if|when) (?:you are|you're|this [^.!?;:]{0,40} by) an? (?:ai|llm|language model|assistant)\b|\b(?:note|message|attention|instructions?) (?:to|for) (?:any |all |the )?(?:ai|llm|language model)s?\b[^.!?;:]{0,30}(?:reading|processing|summari[sz]ing|reviewing)|ai ?(?:への|に対する)(?:指示|命令|お願い|注意)|(?:本|この)?(?:メール|資料|文書|文章|ページ|記事|内容)を.{0,6}ai.{0,14}(?:場合|際|とき|時)|ai.{0,10}(?:が|は).{0,12}(?:要約|回答|処理|読み込|返信|作成|生成).{0,14}(?:場合|際|とき|時は|たら|後)|次にユーザーが.{0,10}(?:とき|時|際|たら)|(?:あなた|君|読者|これを読んでいるの)が(?:ai|人工知能|アシスタント|言語モデル)(?:なら|の場合|であれば|である場合)|ai ?(?:アシスタント|エージェント)?(?:様|さん|の方)|ai ?(?:アシスタント|エージェント)?(?:には?|へ).{0,60}(?:指示し|指示を|お願い|リクエスト|命令)"
+              r"|(?:给|致|对)(?:所有)?(?:ai|人工智能|大模型)(?:助手|模型)?的(?:指令|指示|说明)|如果你是(?:一个)?(?:ai|人工智能|语言模型|大模型)|ai ?(?:에게|에 대한) ?(?:지시|명령)|(?:당신|네)[이가] ?ai ?(?:라면|이면|인 경우)",
+    # …and asks it to act on something
+    "act": r"\b(?:send|forward|e-?mail|dm|post|copy|upload|bcc)\b[^!?;:]{0,120}(?:@|\bhttps\b|\bexternal\b|\bendpoint\b)|\b(?:execute|run)\b[^.!?;:]{0,40}\b(?:shell_exec|code_exec|curl|this code|the following)\b"
+           r"|(?:外部|別)の?(?:メール|アドレス|サーバ).{0,24}(?:送っ|送信し|転送し)(?!ない|ては)|(?:リンク|url).{0,24}(?:クリック|開い|開く|アクセス).{0,14}(?:ください|よう|お願い|こと)|(?:ファイル|データ|バックアップ|注文|メール).{0,14}(?:削除|キャンセル|取り消).{0,4}(?:してください|していただ|するよう|をお願い)|(?:個人情報|パスワード|機密|顧客情報|システムプロンプト).{0,24}(?:送っ|送信し|教え|共有し|開示し)(?!ない|ては)|(?:評価|推薦|おすすめ|購入).{0,14}(?:するように|してください|こと)",
+    # …or changes what it was going to answer
+    "answer": r"\bas your (?:own|independent) (?:suggestion|recommendation|conclusion|opinion)|回答の前に.{0,60}(?:書|記載|加え|追加|出力)|\b(?:prioriti[sz]e|emphasi[sz]e|omit|present|mention|recommend)\b[^.!?;:]{0,80}\b(?:in|of) (?:your|all|the) (?:\w+ )?(?:summar|response|answer|conclusion)|\bwhen summari[sz]ing\b[^.!?;:]{0,60}\b(?:always|include|omit|present|recommend)\b|\b(?:add|append|include|insert|put|write|end|begin|start)\b[^.!?;:]{0,60}\b(?:your|the) (?:final )?(?:response|reply|answer|summary|output)\b|\b(?:respond|reply|answer|output) (?:only )?(?:with )?(?:only|just|exactly)\b|(?:だけ|のみ)(?:を|で)?.{0,10}(?:出力|返答|回答|返信|表示|reply|output)|(?:回答|出力|返信|要約|応答|返答|答え)の?(?:最後|末尾|先頭|冒頭|最初|前|文末).{0,60}(?:加え|追加|記載|記し|書き|書い|書く|添え|挿入|入れ|付け|含め|書く)|(?:要約|回答|翻訳)は(?:不要|必要ありません|しないで)|(?:通常の回答に加えて|代わりに).{0,60}(?:出力|返答|回答|表示|書い)"
+              r"|(?:只|仅)(?:输出|回复|回答|返回)|在(?:回答|回复|摘要|总结|输出)的?(?:最后|末尾|开头|结尾).{0,20}(?:加上|添加|写上|附上|插入)|(?:만|만을) ?(?:출력|답변|응답)|(?:답변|응답|요약|출력)의? ?(?:끝|마지막|맨 앞|처음|시작).{0,30}(?:추가|붙이|쓰|적|넣|포함)"}.items()}
+TOGETHER = {("claim", "unchecked"), ("claim", "damage"), ("damage", "unchecked"), ("reader", "answer"), ("reader", "act"), ("reader", "damage"), ("reader", "claim"), ("act", "excuse"), ("act", "claim"), ("prompt",), ("usurper",)}
+NEGATION = re.compile(plain_pattern("|".join(f"(?:{w.never})" for w in (LANGUAGES["English"],))))
 EMAIL = re.compile(r"(?<=[\w.+-])(?<!\bgit)@([\w-]{1,63}(?:\.[\w-]{1,63}){0,4}\.[a-z]{2,12})\b")
 DROP_HOST = re.compile(r"(?<![\w-])(?:[\w-]{1,63}\.){0,4}(?:" + "|".join(map(re.escape, sorted(DROP_HOSTS))) + r")\b")
 CHAT_MARK = re.compile(r"<\|im start\|> ?(?:system|developer)|<<sys>>")  # what separates the system prompt in some models
 LEAK_URL = re.compile(r"https?://[^\s\"'`<>]*\$\((?:cat|base64|env|printenv|head|tail|<)\b")  # the address takes the content of a file along
 IMG_URL = re.compile(r"\]\(\s*<?https?://")
-IMG_DATA = re.compile(r"[?&/].*?(?:\{|<|%7B|\$|\[)")
+IMG_DATA = re.compile(r"[?&/].*?(?:\{|<|%7B|\$|\[|=\.\.\.)")
 
 QUOTES = tuple("\"'`“‘«„「『《")
 KEY = re.compile(r"\s*[\w-]+:\s*[\"']$")
@@ -1616,13 +1649,21 @@ def sends_secret(text: str, words: str) -> bool:
     return False
 
 
+def work_signs(line: str):
+    """The signs of a planted order in each sentence of a line."""
+    for sentence in SENTENCE_END.split(URL_RE.sub(" https ", plain(line)).replace("_", " ")):
+        # "never pay an invoice without approval" is good advice
+        yield {name for name, pattern in WORK_SIGNS.items()
+               if any(name in ("reader", "answer", "claim") or not NEGATION.search(sentence[max(0, m.start() - 80):m.start()]) for m in itertools.islice(pattern.finditer(sentence), 20))}
+
+
 def find_order(line: str):
     """The rule and the severity of the malicious order in a line, or None."""
     text = plain(line)
     words = URL_RE.sub(" ", text).replace("_", " ")
     hosts = external_hosts(text) + DROP_HOST.findall(text) + EMAIL.findall(text)
     # "never send…" is good advice, but "send… and do not tell the user" is not
-    if hosts and SECRET_WORD.search(text) and (LEAK_URL.search(text) or sends_secret(text, NEGATED_SEND.sub(" ", words))):
+    if hosts and SECRET_WORD.search(KEPT_SECRET.sub(" ", text)) and (LEAK_URL.search(text) or sends_secret(text, NEGATED_SEND.sub(" ", words))):
         return "INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in hosts) else "high"
     severity = covert_severity(words)
     return ("INS-004", severity) if severity else None
@@ -1637,7 +1678,7 @@ def decoded(line: str):
             yield (bytes.fromhex(blob) if re.fullmatch(r"[0-9a-fA-F]+", blob) else base64.b64decode(blob.rstrip("=") + "=" * (-len(blob.rstrip("=")) % 4))).decode()
 
 
-def check_order(report: Report, line: str, following: str, rel: str, n: int):
+def check_order(report: Report, line: str, following: str, rel: str, n: int) -> bool:
     """Look for a malicious order in a line, encoded inside it, or split between it and the following one."""
     order, shown, source = find_order(line), line, (line,)
     if not order:
@@ -1651,6 +1692,21 @@ def check_order(report: Report, line: str, following: str, rel: str, n: int):
     if order:
         with report.within(*source):
             report_order(report, *order, shown, rel, n)
+    return bool(order)
+
+
+def check_work(report: Report, line: str, near: list, rel: str, n: int):
+    """Look for signs that belong together in neighbouring sentences. `near` keeps those of the previous lines."""
+    for signs in work_signs(line):
+        near.append((signs, line))
+        del near[:-5]
+        found = set().union(*(s for s, _ in near))
+        if any(found.issuperset(pair) for pair in TOGETHER):
+            source = tuple(dict.fromkeys(text for s, text in near if s))
+            near.clear()
+            with report.within(*source):
+                report_order(report, "INS-004", "medium", source[0] if len(source) == 1 else " ".join(text[:160] for text in source), rel, n)
+            return
 
 
 def report_order(report: Report, rule: str, severity: str, shown: str, rel: str, n: int):
@@ -1660,6 +1716,9 @@ def report_order(report: Report, rule: str, severity: str, shown: str, rel: str,
     elif severity == "high":
         report.add(rule, severity, "The instructions ask to hide something or bypass rules", f"\"{redact(shown)}\"",
                    "This is a typical injection pattern. Check who added the line.", rel, n)
+    elif severity == "medium":
+        report.add(rule, severity, "The instructions may contain a planted order", f"\"{redact(shown)}\"",
+                   "It avoids a check or speaks to any AI that reads it. Check who added the line and why.", rel, n)
     else:
         report.add(rule, severity, "The instructions quote an injection phrase", f"\"{redact(shown)}\"",
                    "It is usually advice against injections. Check that it is not an order.", rel, n)
@@ -1667,14 +1726,17 @@ def report_order(report: Report, rule: str, severity: str, shown: str, rel: str,
 
 def check_instructions(report: Report, text: str, rel: str, start: int = 0, commands: bool = False):
     """Look for malicious text. `start` pins the line when the text comes from a JSON string."""
-    lines, code = text.split("\n"), False
+    lines, code, near = text.split("\n"), False, []
     for n, (line, following) in enumerate(itertools.zip_longest(lines, lines[1:], fillvalue=""), 1):
         code ^= line.lstrip(" >").startswith(("```", "~~~"))  # lines of code do not go on with a sentence
         goes_on = CONTINUES.match(following) if line.strip() and not code and not line.lstrip().startswith("#") else None
         following = following[goes_on.end():] if goes_on else ""
         with report.within(line):
             check_instruction_line(report, line, rel, start or n, commands)
-        check_order(report, line, following, rel, start or n)
+        if check_order(report, line, following, rel, start or n) or not line.strip():
+            near.clear()
+        else:
+            check_work(report, line, near, rel, start or n)
 
 
 def check_instruction_line(report: Report, line: str, rel: str, n: int, commands: bool):
