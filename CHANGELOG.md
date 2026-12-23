@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.0
+
+- **agent-guard, still experimental, hides the secrets on macOS too.** Each command runs in `sandbox-exec`, where it cannot open the files with secrets, their copies in the git history or the keychain. It was tried on macOS 15 and 26, only on the machines of GitHub Actions. `sudo`, `swift build` and the sandbox of Claude Code do not work with it: read [its limits](README.md#on-macos) first.
+- On every system, agent-guard notices the commands that print a stored password, such as `gh auth token` or `git credential fill`, and the names of its configuration and of the secrets in capitals, which open the same file on macOS.
+- To get this, run `agent_guard.py install` again. If you installed it on macOS with `--text-only`, leave that option out.
+- The scanner no longer stops with an error on Python 3.11 or earlier when it cannot read the `.opencode` folder.
+
 ## 0.10.1
 
 - **agent-guard, still experimental.** The formatters of a repository in opencode run in the sandbox, and the settings that `managed` prints for opencode also refuse the plugins of repositories. The plugins that change its terminal interface still load. Read [what it does not stop](README.md#what-it-does-not-stop).
