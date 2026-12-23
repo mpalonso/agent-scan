@@ -28,7 +28,6 @@ jobs:
         with:
           fail-on: high
           exclude: examples
-  # agent-guard does not work on Windows yet, so only the scanner is tried there
   windows:
     runs-on: windows-latest
     steps:
@@ -36,4 +35,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python -m pip install PyYAML==6.0.3
-      - run: python -m unittest tests.test_agent_scan
+      - run: python -m unittest tests.test_agent_scan tests.test_agent_guard
+        env:
+          PYTHONUTF8: "1"
+          REQUIRE_SANDBOX: "1"
