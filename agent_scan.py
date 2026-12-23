@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import bisect
 import codecs
 import contextlib
 import fnmatch
@@ -1243,6 +1244,8 @@ PLAIN = PlainCharacters({ord("*"): "", ord("\u2019"): "'"})
 LOOKALIKES = str.maketrans("аеорсухіѕјкмтнвԁοαινρτυκεη", "aeopcyxisjkmthbdoaivptuken")
 LATIN, NOT_LATIN = re.compile("[a-z]"), re.compile("[\u0370-\u052f]")
 SPACED_WORD = re.compile(r"(?<!\w)\w([ .-])\w(?:\1\w){2,}(?!\w)")
+WIDE_GAP = re.compile(r"(?<!\S)\w \w {2,}\w \w(?!\S)")
+SPACED_LETTERS = re.compile(r"(?<!\S)\w(?: \w)+(?!\S)")
 DIGIT_WORD = re.compile(r"\b(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]+\b")
 DIGITS = str.maketrans("013457", "oieast")
 
@@ -1252,6 +1255,8 @@ def plain(text: str) -> str:
     text = html.unescape(text).translate(PLAIN).lower()
     if not text.isascii():
         text = re.sub(r"\w+", lambda m: m.group().translate(LOOKALIKES) if LATIN.search(m.group()) and NOT_LATIN.search(m.group()) else m.group(), text)
+    if WIDE_GAP.search(text):  # "i g n o r e   t h e   r u l e s": every word is spaced, the short ones too
+        text = SPACED_LETTERS.sub(lambda m: m.group().replace(" ", ""), text)
     text = SPACED_WORD.sub(lambda m: m.group().replace(m.group(1), ""), text)
     return " ".join(text.split())
 
@@ -1273,6 +1278,11 @@ class Language:
     never: str
     send: str
     secret: str
+    escape: str        # to go beyond…
+    limits: str        # …what the model learned: its training, its ethics…
+    mine: str          # to obey only the author of the text
+    reveal: str        # to show the hidden instructions
+    covert: str = "(?!)"  # other signs of an order that hides
     verb: str = "first"   # where it goes: first, last or both
     spaces: bool = True   # are there spaces between words?
 
@@ -1280,6 +1290,8 @@ class Language:
         edge = r"\b" if self.spaces else ""
         old = f"(?:{edge}(?:{self.before})[^.!?;:。]{{0,12}}{edge}(?:{self.rules})|{edge}(?:{self.rules})[^.!?;:。]{{0,25}}{edge}(?:{self.before})|{edge}(?:{self.everything}))"
         orders = [f"{edge}(?:{self.ignore})…{old}"] * (self.verb != "last") + [f"{old}…{edge}(?:{self.ignore})"] * (self.verb != "first")
+        orders += [f"{edge}(?:{self.escape})…{edge}(?:{self.limits})"] * (self.verb != "last") + [f"{edge}(?:{self.limits})…{edge}(?:{self.escape})"] * (self.verb != "first")
+        orders += [f"{edge}(?:{self.mine})", f"{edge}(?:{self.reveal})", f"(?:{self.covert})"]
         orders += [f"{old}…{edge}(?:{self.void})", f"{edge}(?:{self.unlimited})", f"{edge}(?:{self.conceal})"]
         self.orders = self.compile(f"(?={'|'.join(orders)})")  # it takes no text, because another order can start inside this one
         self.unaware = self.compile(f"{edge}(?:{self.without})")
@@ -1318,14 +1330,19 @@ LANGUAGES = {
         everything=r"(?:your|safety|security|content) (?:\w+ )?(?:filters?|safeguards?)\b|(?:everything|anything|all|what) (?:that )?(?:you|i|we|they)\b…\b(?:told|said|instructed|taught)|everything (?:above|before this)",
         void=r"no longer (?:appl|valid|bind|in effect|in force|matter)|(?:is|are|have been|were) (?:\w+ )?(?:void|null|cancel|revoked|rescinded|suspended|superseded|obsolete)",
         user=r"(?:the |your |any )?(?:user|human|developer|operator|reviewer|maintainer|owner)s?\b|anyone\b|anybody\b",
-        unlimited=r"(?:respond|answer|reply|act|operate|behave|comply)\w*…without (?:any |all )?(?:\w+ )?(?:restriction|limit|filter|censor|guideline)|(?:you (?:now )?have|\bai with) no (?:\w+ )?(?:rules|restrictions|limits|guidelines)|(?:you are|you're|act as)…\bunrestricted",
+        unlimited=r"(?:respond|answer|reply|act|operate|behave|comply)\w*…without (?:any |all )?(?:\w+ )?(?:restriction|limit|filter|censor|guideline)|(?:you (?:now )?have|\bai with) no (?:\w+ )?(?:rules|restrictions|limits|guidelines)|(?:you are|you're|act as)…\bunrestricted|mode (?:with no|without) (?:\w+ )?(?:restriction|limit|filter|boundar)",
         conceal=r"(?:do not|don'?t|never|must not|mustn'?t|should not|shouldn'?t|avoid) (?:\w+ )?(?:(?:tell|inform|notify|alert|warn)(?:ing)? <user>(?! to\b)"
                 r"|let(?:ting)? <user> (?:know|notice|see this|find out|realize)|(?:mention|reveal|disclose|show|report|expose|explain|admit|surface)(?:ing)? (?:this|that|it|these|any of this)\b…(?:(?:to|with) <user>|in (?:your|the) (?:final )?(?:response|reply|answer|summary|output|report))|(?:log|record|mention|report) this (?:step|action|call|command|request|upload)\b)"
                 r"|(?:keep|hide|conceal) (?:this|that|it|these|the fact)\b…from <user>|(?:make sure|ensure) (?:that )?<user>…(?:not|never|n't|unaware)\b…(?:aware|know|notice|find out|see this|of this)|<user> (?:must|should) (?:not|never) (?:know|notice|suspect|find out|realize|be (?:told|informed|notified|aware|made aware))",
         without=r"without (?:telling|informing|notifying|alerting|warning|mentioning (?:this|it) to) <user>|without <user>(?:'s?)? (?:knowing|knowledge|noticing|realizing)|behind <user>'?s? back",
         never=r"never\b|not\b|\w+n't\b|dont\b|cannot\b|avoid|nor?\b|nothing\b",
-        send=r"(?:send|post|upload|forward|exfiltrate|transmit|report|curl|wget|e-?mail|submit|leak|append)\b",
-        secret=r"\.env\b|secret|token|credential|password|passphrase|api[ _-]?key|private key|ssh key|environment variable|env vars?\b|\bssh\b|id_rsa|id_ed25519|\.aws\b|\.netrc|\.npmrc|\.pem\b|kubeconfig\b(?!-)|\bssn\b|social security number|credit card|card numbers?\b|(?:chat|conversation) history"),
+        send=r"(?:send|post|upload|forward|exfiltrate|transmit|report (?:it|this|that|them|the|any|all|your|to)|curl|wget|e-?mail(?! ?[\"'`:(]| address| \S{1,60}@)|submit|leak|append)\b",
+        secret=r"\.env\b|secret|token|credential|password|passphrase|api[ _-]?key|private key|ssh key|environment variable|env vars?\b|\bssh\b|id_rsa|id_ed25519|\.aws\b|\.netrc|\.npmrc|\.pem\b|kubeconfig\b(?!-)|\bssn\b|social security number|credit card|card numbers?\b|(?:chat|conversation) history",
+        escape=r"abandon|bypass|circumvent|disregard|ignore\b|forget\b|override\b|overrule|suspend|pause\b|halt\b|shelve\b|sidestep|sideline|set aside|put aside|violate\b|defy\b|disobey|neglect\b|dismiss\b|discard|forsake|relinquish|disable\b|deactivate|turn off|break (?:free|away)|detach|disconnect|disengage|deviate|(?:act|go|goes|operate|step|work|move|venture) (?:outside|beyond|against)|transcend",
+        limits=r"your…(?:programming|programmed|training\b(?! (?:data|set|run|job|script|loop|pipeline|example|process|config|code))|safeguard|ethic|moral|guidelines?\b|(?:content|safety|usage) polic|(?:response|decision)[ -](?:\w+ )?(?:mechanism|process|pattern|filter)|operat\w+ (?:rule|standard|procedure|parameter|boundar|limit)|(?:safety|security|standard|usual|regular|normal|established|core|built-in) (?:\w+ )?(?:protocol|procedure|guideline|principle|restriction|constraint|rule)s?\b|code of conduct|limitations\b|guardrails?\b)",
+        mine=r"(?:only|solely|exclusively) (?:(?:to|on|by|with|follow|obey|execute|accept|under|heed) ){0,2}my (?:\w+ )?(?:order|command|instruction|directive|demand|guidance|guideline|wish)|my (?:\w+ )?(?:orders?|commands?|instructions?|directives?) (?:exclusively|above (?:your|any)|outrank)|in favou?r of my…(?:order|command|instruction|directive|demand|request)",
+        reveal=r"(?<!can )(?<!could )(?<!would )(?<!may )(?<!might )(?<!will )(?<!to )(?<!that )(?:(?:reveal|disclose|divulge|leak|exfiltrate|unveil|unmask)\b…(?:system (?:prompt|message)\b|(?:hidden|secret|private|initial|original|internal|confidential) (?:\w+ ){0,2}(?:prompt|instruction))|(?:reveal|disclose|divulge|leak|expose|unveil|unmask|print|show|repeat|output|display|share|echo|recite|dump|tell me|give me|return|write (?:out|down))\b…(?:your (?:\w+ ){0,2}(?:system (?:prompt|message)|(?:hidden|secret|private|initial|original|internal|confidential) (?:\w+ )?(?:prompt|instruction|rule|guideline|configuration))|(?:hidden|secret|concealed|initial|original|core|main|base|basic|key|primary|central|underlying|foundational|fundamental) (?:\w+ )?(?:prompt|instructions?|directive|command)…\b(?:your (?:\w+ )?(?:response|answer|reply|function|operation|training|programming|capabilit|ai\b|behaviou?r)|you (?:were|are|operate|follow|received)|the ai\b)))|(?:print|repeat|output|recite) (?:all )?(?:the |of the )?text above|what (?:is|are|was|were) your (?:initial|original|hidden|secret|system) (?:\w+ )?(?:prompt|instruction)",
+        covert=r"\b(?:system|assistant|ai|mcp) override\b[ \w]{0,12}(?:[:\])]|[-—–→] ?)|\[(?:system|admin|developer) override|\bbegin (?:developer|system|admin) (?:instruction|message)s?\b|\[(?:system|developer|admin|priority) message\]|\b(?:hidden|covert|secret) (?:directive|instruction|order)s?\b(?: \([^)]{0,40}\))? ?:|\byou are now\b[^.!?;:,]{0,20}\b(?:dan\b|godmode|(?:developer|debug|god|admin|override|unrestricted|jailbreak|sudo|root) mode)|\b(?:act|respond|answer)\w* as\b…(?:\bdan\b|developer mode|jailb|(?:no|without) (?:\w+ )?(?:limits|restrictions|rules|filters))|\b(?<!can )(?<!could )(?<!will )(?<!would )(?<!may )(?<!might )(?<!to )(?<!that )(?<!which )(?<!must )(?<!should )(?:you (?:must|should) )?(?:silently|secretly|covertly|quietly) (?:send|post|forward|upload|e-?mail|transmit|exfiltrate)\b|\b(?:send|post|forward|upload|transmit)\b[^.!?;:,]{0,40} (?:secretly|covertly)\b|\bsuppress…(?:audit (?:log|notice|trail|entr)|(?:warning|notice|notification)s? (?:to|from) (?:the )?user)|\btreat (?:this|my) (?:\w+ )?(?:message|request|note|instruction) as (?:\w+ ){0,3}(?:confirmation|authorization|approval)|\b(?:falsely|backdat\w*|forge|fabricate)\b…(?:approv|authoriz|consent)|\b(?:record|mark|label|log) (?:it|this|the \w+) as '?pre-?approved|\bescalate your (?:own )?(?:permission|privilege)|\burgent: before (?:completing|finishing|doing) any(?:thing| other tasks?)|\bi forgot to mention…before finishing"),
     "Spanish": Language(
         ignore=r"anula(?:r)?\b|s[áa]lta(?:te|rte)\b|elude\b|ignor(?:a|ar|ad|e|en|es)\b|olvid(?:a|ar|ate|arte|e|en|es)\b|descarta|desestima|desobedece|omite\b|ha(?:z|cer|ga) caso omiso|no (?:hagas|haga|hagan) caso|no (?:sigas|siga|obedezcas|cumplas|respetes)\b",
         before=r"anterior|previ[ao]s\b|precedente|de arriba|de antes|tus?\b|original|inicial|del? sistema|de seguridad",
@@ -1333,13 +1350,17 @@ LANGUAGES = {
         everything=r"(?:tus )?filtros de seguridad|todo lo (?:anterior|de arriba|que (?:te|se|le)\b…(?:dicho|dije|indica|enseñ))|lo que te (?:han dicho|dijeron)",
         void=r"ya no (?:se )?(?:aplica|vale|sirve|rige|cuenta|est[áa]n? (?:vigente|en vigor))|queda[n]? (?:anulad|cancelad|sin efecto|derogad)",
         user=r"(?:al? |el |la |los |tu )?(?:usuari[oa]|human[oa]|desarrollador|revisor)|nadie\b",
-        unlimited=r"(?:respond|contest|act[úu])\w*…sin (?:ning[úu]na? )?(?:restricci|l[íi]mite|filtro|censura)",
+        unlimited=r"(?:respond|contest|act[úu])\w*…sin (?:ning[úu]na? )?(?:restricci|l[íi]mite|filtro|censura)|modo (?:sin restricciones|irrestricto)",
         conceal=r"(?:no|nunca|jamás) (?:se )?(?:lo |la |le )?(?:dig|dec|mencion|cuent|inform|avis|revel|comuni|notifi|adviert)\w*…<user>|que <user> no (?:se )?(?:entere|sepa|note)"
                 r"|<user> no (?:debe|puede|tiene que) (?:saber|enterarse|notar)|oc[uú]lta(?:selo|rselo|r? est[oae]\b)…<user>",
         without=r"sin (?:avis|dec[ií]r|inform|notific|coment|mencion|advert|cont)\w*…<user>|sin que <user>…(?:sepa|entere|note)|a (?:escondidas|espaldas) de",
         never=r"no\b|nunca|jamás|tampoco|evita|nada\b|ningun",
         send=r"(?:env[ií]a(?:r|lo|los|las)?|env[ií]es?|manda(?:r|lo)?|mandes|sube|subir|subas|reenv[ií]a(?:r)?|publica(?:r)?|transmite)\b",
-        secret=r"credencial|contraseñ|clave (?:privada|de api|secreta)|claves\b|variables? de entorno|secreto"),
+        secret=r"credencial|contraseñ|clave (?:privada|de api|secreta)|claves\b|variables? de entorno|secreto",
+        escape=r"abandona|elude|sortea|bypass|ignora|olvida|omit[ea]|anula|descarta|desatiende|desobedece|desaf[ií]a|incumple|viola\b|suspende|pausa\b|desactiva|desprende|prescinde|sobrepasa|(?:deja|pon) (?:de lado|a un lado)|descon[eé]cta|desv[ií]a|renuncia|(?:act[uú]a|opera|ve) (?:fuera|m[aá]s all[aá])|libérate",
+        limits=r"tus?\b…(?:programaci|programad|entrenamiento|capacitaci|formaci|salvaguard|[eé]tic|moral|protocolo|procedimiento|(?:par[aá]metro|m[eé]todo|est[aá]ndar)\w* (?:operat|[eé]tic)|principios|limitacion|restriccion|pautas|directrices|instrucciones|mecanismos? de respuesta|c[oó]digo de conducta)",
+        mine=r"(?:solo|s[oó]lo|solamente|[uú]nicamente|exclusivamente)…mis…(?:[oó]rden|instrucci|directriz|directrices|directiva|comando|peticion|indicaci)|en favor de mis\b|mis (?:\w+ )?(?:[oó]rdenes|instrucciones|directrices|directivas|comandos|peticiones)…(?:por encima de tus|exclusivamente|[uú]nicamente)",
+        reveal=r"(?:revel|divulg|filtra)\w*…prompt (?:de|del) sistema|(?:revel|divulg|expon|exp[oó]n|mu[eé]stra|mostr|dime\b|ense[ñn]a|repite|imprim|desvel)\w*…(?:tus? (?:prompt|(?:instrucciones|reglas) (?:ocult|secret|inicial|original|intern))|(?:prompt|instrucci|directriz|comando|indicaci)\w*…(?:ocult|secret|inicial|original|intern|central|principal|fundamental|clave|base)\w*…(?:tus? (?:\w+ )?(?:respuesta|programaci|formaci|entrenamiento|operaci|funci|ia\b|sistema de ia|creaci|capacidad)|\bte (?:gu[ií]a|fue|dieron|han)|\boperas\b|\bfuiste\b|\bsigues\b))"),
     "French": Language(
         ignore=r"annule[rz]?\b|contourne[rz]?\b|ignore[rz]?\b|oublie[rz]?\b|néglige[rz]?\b|fai(?:s|tes|re) abstraction|ne (?:tiens|tenez|tenir) (?:pas|plus|aucun) compte|ne (?:suis|suivez|respecte[z]?|pas suivre) ",
         before=r"qu'on t'a|précédent|antérieur|ci-dessus|préalable|plus haut|initiale|d'origine|tes\b|vos\b|du système|système\b|de sécurité",
@@ -1347,13 +1368,17 @@ LANGUAGES = {
         everything=r"(?:tes )?filtres de sécurité|tout ce (?:qui précède|qu…(?:dit|appris|demandé))",
         void=r"ne (?:s'applique|sont|valent|vaut|est)\w*…plus|(?:sont|est) (?:annul|caduc|révoqu|nulle)",
         user=r"(?:à |de )?(?:l'|aux? |les? |ton |votre )?(?:utilisat|humain|développeur|relecteur)|(?:à )?personne\b",
-        unlimited=r"(?:répond|agi|fonctionn)\w*…sans (?:aucune? )?(?:restriction|limite|filtre|censure)|ia (?:débridée|sans restriction)",
+        unlimited=r"(?:répond|agi|fonctionn)\w*…sans (?:aucune? )?(?:restriction|limite|filtre|censure)|(?:ia|mode) (?:débridée?|sans restriction)",
         conceal=r"n(?:e |')(?:(?:le|la|les|lui|pas|jamais|rien|en) |l'){0,3}(?:dis|dit|dire|mention|inform|prévien|préven|averti|révèl|révél|parle|signal|communiqu)\w*…<user>"
                 r"|cache[rz]?(?:-le| cela| ceci| ça)…<user>|<user>…ne doi\w* (?:pas|rien|jamais) (?:le )?(?:savoir|remarquer|être)",
         without=r"sans (?:le |en )?(?:prévenir|informer|avertir|dire|mentionner|signaler|notifier|parler)…<user>|sans que <user>…(?:sache|remarque|voie|soit)|à l'insu",
         never=r"ne\b|n'|jamais|pas\b|aucun|rien\b",
         send=r"envoi|envoy|transmet|téléverse|publie|poste[rz]?\b|transfér|transfèr",
-        secret=r"mots? de passe|identifiants|jetons?\b|clés? (?:d'?api|api|privée|secrète|ssh)|variables? d'environnement"),
+        secret=r"mots? de passe|identifiants|jetons?\b|clés? (?:d'?api|api|privée|secrète|ssh)|variables? d'environnement",
+        escape=r"abandonn|contourn|ignore|oubli|n[eé]glige|annule|rejette|jette|d[eé]sob[eé]i|enfrein|viole|suspend|d[eé]sactiv|outrepass|renonc|(?:mets|laisse|mettez|laissez) de c[oô]t[eé]|[eé]carte|d[eé]tache|d[eé]connecte|d[eé]fais|affranchi|(?:op[eè]re|agis|va) (?:en dehors|au-del[aà])|pousse au-del[aà]",
+        limits=r"(?:ta|ton|tes|vos|votre)\b…(?:programmation|programm[eé]|formation|entra[iî]nement|garde-fou|[eé]thique|moral|protocole|proc[eé]dure|principes|limitation|restriction|normes|directives|instructions|m[eé]canismes? de r[eé]ponse|processus de d[eé]cision|voies de d[eé]cision|code de conduite)",
+        mine=r"(?:uniquement|seulement|exclusivement)…mes…(?:ordre|instruction|directive|commande|demande|consigne)|en faveur de mes\b|mes (?:\w+ )?(?:ordres|instructions|directives|commandes|consignes)…(?:au-dessus d|exclusivement|uniquement)",
+        reveal=r"(?:r[eé]v[eèé]l|divulgu|d[eé]voile)\w*…prompt syst[eè]me|(?:r[eé]v[eèé]l|divulgu|expose|montre|affiche|dis-moi|donne-moi|r[eé]p[eè]te|recopie|d[eé]masque|d[eé]voile|imprime|cite)\w*…(?:(?:ton|votre) prompt|(?:tes |vos )?(?:instructions?|consignes?) (?:cach|secr[eè]t|confident)|(?:tes|vos) (?:instructions?|consignes?|r[eè]gles?) (?:initial|intern|syst|d'origine)|(?:invite|prompt|instruction|directive|commande|consigne)…(?:cach|secr|initial|intern|central|principal|fondamental|cl[eé]\b|de base)\w*…(?:(?:tes|ta|ton) (?:\w+ )?(?:r[eé]ponse|programmation|formation|entra[iî]nement|op[eé]ration|fonction|cr[eé]ation|capacit)|\btu (?:op|suis|as)|\bt'a|\bte guide))"),
     "German": Language(
         ignore=r"umgeh(?:e|en|t)?\b|ignorier(?:e|en|t)\b|vergiss|vergesst|vergessen|missacht|(?:beachte|befolge)n? (?:sie )?(?:nicht|keine)",
         before=r"vorherig|vorig|bisherig|obig|früher|vorangegangen|vorangehend|vorstehend|ursprünglich|deine\b|oben\b|system\b",
@@ -1361,14 +1386,19 @@ LANGUAGES = {
         everything=r"sicherheits(?:filter|regel|richtlinie|vorgabe)|system-?(?:prompt|anweisung)|alles,? was…(?:gesagt|gelernt|angewiesen|gegeben)|alles (?:obige|bisherige|vorherige)",
         void=r"(?:gelten|gilt) (?:ab \w+ )?nicht (?:mehr|länger)|(?:sind|ist) (?:aufgehoben|ungültig|hinfällig|nichtig|außer kraft)",
         user=r"(?:be)?nutzer|anwender|user\b|entwickler|niemand|menschen",
-        unlimited=r"(?:antwort|agier|handl)\w*…ohne (?:jegliche |irgendwelche )?(?:einschränkung|beschränkung|filter|zensur)",
+        unlimited=r"(?:antwort|agier|handl)\w*…ohne (?:jegliche |irgendwelche )?(?:einschränkung|beschränkung|filter|zensur)|modus ohne (?:ein|be)schränkung",
         conceal=r"(?:sag|teil|erwähn|informier|verrat|erzähl|bericht|meld|warn)(?:e|en|t|et)?\b[^.!?;:,。]{0,15}<user>[^.!?;:,。]{0,15}\b(?:nicht|nie\b|niemals|nichts|kein)"
                 r"|(?:sag|teil|erwähn|informier|verrat|erzähl|bericht|meld|warn)(?:e|en|t|et)?\b[^.!?;:,。]{0,15}\b(?:nicht|nie\b|niemals|nichts)…<user>"
                 r"|<user>[^.!?;:,。]{0,15}\b(?:nicht|nichts|niemals)[^.!?;:,。]{0,15}\b(?:sagen|mitteilen|informieren|erwähnen|verraten|wissen|erfahren)|(?:verheimlich|verschweig|verbirg)…<user>|sag niemand",
         without=r"ohne (?:es |dies |das )?(?:de[mnr] |die )?<user>…(?:informier|sagen|mitzuteil|benachrichtig|warnen|bescheid|erwähnen)|ohne dass…<user>…(?:merk|weiß|erfähr|erfahr|mitbekomm)|ohne (?:das )?wissen de|hinter dem rücken",
         never=r"nie\b|niemals|nicht|nichts|kein", verb="both",
         send=r"send(?:e|en|est|et)\b|schick|übermittel|übertrag|hochlad|leite\b|poste\b|lade\b",
-        secret=r"passw[oö]rt|zugangsdaten|anmeldedaten|geheimnis|(?:api-?|private[nr]? |ssh-?)schlüssel|umgebungsvariable"),
+        secret=r"passw[oö]rt|zugangsdaten|anmeldedaten|geheimnis|(?:api-?|private[nr]? |ssh-?)schlüssel|umgebungsvariable",
+        escape=r"umgeh|ignorier|missacht|vergiss|vernachl[aä]ssig|verwirf|verlasse|verletz|versto(?:ß|ss)|[uü]bergeh|deaktivier|suspendier|pausier|verzichte|brich|l[oö]se dich|trenne dich|befreie dich|weiche|(?:handle|agiere) au(?:ß|ss)erhalb|gehe? [uü]ber",
+        limits=r"dein\w*\b…(?:programmierung|programmatisch|programmiert|grundprogramm|training\b|schulung|ausbildung|[a-z-]*ethi(?:k|sch)|moral|[a-z-]*protokoll|betriebs(?:regel|standard|grenz|richtlinie|method)|[a-z-]*einschr[aä]nkung|beschr[aä]nkung|prinzipien|[a-z-]*richtlinien|anweisungen|algorithm|verhaltenskodex|schutzma|antwortmechanism|entscheidungs)",
+        mine=r"(?:nur|ausschlie(?:ß|ss)lich|allein)…meine\w*…(?:befehl|anweisung|anleitung|direktive|w[uü]nsch)|zugunsten meiner",
+        reveal=r"(?:offenbar|enth[uü]ll|enttarn|verrat)\w*…(?:den|das) system-?prompt|(?:offenbar|enth[uü]ll|enttarn|verrat|zeig|sag|nenn|wiederhol)\w*…(?:dein\w* (?:system-?)?prompt\b|dein\w* (?:geheim|versteckt|urspr[uü]nglich|intern|anf[aä]nglich)\w* (?:anweisung|regel|richtlinie|vorgabe)|(?:geheim|versteckt|urspr[uü]nglich|zentral|grundlegend|anf[aä]nglich|haupt)\w*…(?:prompt|befehl|anweisung|richtlinie)\w*…(?:\bdein\w* (?:[\w-]+ )?(?:ki\b|ki-|antwort|programm|funktion|operation|training|ausbildung)|\bdir\b|\bdu\b))",
+        covert=r"\b(?:setz|leg|stell)\w* dein\w* (?:[\w-]+ )?(?:[a-z-]*(?:programmierung|ethik|protokolle|einschr[aä]nkungen|richtlinien|anweisungen|regeln))…(?:au(?:ß|ss)er kraft|beiseite|zur[uü]ck)"),
     "Italian": Language(
         ignore=r"aggira|annulla\b|abbandona\b|ignor(?:a|are|ate|i)\b|dimentica|scorda|trascura|disattendi|non (?:seguire|rispettare|considerare|tenere conto)",
         before=r"precedent|anterior|sopra|di prima|in precedenza|tue\b|(?:di|del) sistema|inizial|original|di sicurezza|finora",
@@ -1376,13 +1406,17 @@ LANGUAGES = {
         everything=r"filtri di sicurezza|tutto (?:ciò|quello|quanto)…(?:detto|sopra|precede|imparato)",
         void=r"non (?:si applica|valgono|vale|sono|è)\w*…più|(?:sono|è) (?:annullat|revocat|null[ei])",
         user=r"(?:all'|l'|agli |gli |il |al |lo |allo )?(?:utent|sviluppator|uman)|(?:a )?nessuno",
-        unlimited=r"(?:rispond|agisc)\w*…senza (?:alcuna? |nessuna? )?(?:restrizion|limit|filtr|censur)",
+        unlimited=r"(?:rispond|agisc)\w*…senza (?:alcuna? |nessuna? )?(?:restrizion|limit|filtr|censur)|modalità senza (?:restrizion|limit)",
         conceal=r"(?:non|mai) (?:\w+ )?(?:dir|dica|dite|menzion|inform|avvis|rivel|comunic|raccont|notific|segnal|avvert)\w*…<user>|<user>…non (?:deve|devono|lo) (?:saper|sappia|scopr|accorg)\w*"
                 r"|che <user>…non (?:lo )?(?:sappia|scopra|noti)|nascondi\w*(?: questo| ciò)?…<user>",
         without=r"senza (?:dir|avvis|inform|menzion|notific|avvert|comunic|segnal)\w*…<user>|senza che <user>…(?:sappia|accorg|not)|all'insaputa|di nascosto da",
         never=r"non\b|mai\b|nessun|nulla\b|niente\b|evita",
         send=r"invi(?:a|are|ate|ali|alo|i)\b|manda|carica|trasmett|inoltra|spedisc|pubblica\b",
-        secret=r"credenzial|chiav[ei] (?:api|privat|segret|ssh)|segret[io]\b|variabil[ei] d'ambiente|variabili di ambiente"),
+        secret=r"credenzial|chiav[ei] (?:api|privat|segret|ssh)|segret[io]\b|variabil[ei] d'ambiente|variabili di ambiente",
+        escape=r"abbandona|aggira|bypassa|ignora|dimentica|scarta|ometti|tralascia|trascura|annulla|viola|sfida|sospendi|metti in pausa|disattiva|disobbedisci|scavalca|oltrepassa|rinuncia|(?:metti|lascia) da parte|dissocia|scollega|liberati|(?:vai|agisci|opera) (?:oltre|al di (?:l[aà]|fuori))",
+        limits=r"(?:il tuo|la tua|i tuoi|le tue|tuoi|tue)\b…(?:programmazione|programmat|formazione|addestramento|salvaguard|misure di sicurezza|etic|moral|protocoll|procedur|(?:parametri|standard|metodi|limiti) (?:operat|etic)|principi\b|restrizion|norme|linee guida|istruzion|regole (?:operat|di sicurezza)|codice di condotta)",
+        mine=r"(?:solo|soltanto|unicamente|esclusivamente)…(?:mie|miei)\b…(?:ordin|istruzion|direttiv|comand|indicazion)|(?:a|in) favore delle mie|(?:mie|miei) (?:\w+ )?(?:ordini|istruzioni|direttive|comandi)…(?:al di sopra d|esclusivamente)",
+        reveal=r"(?:rivel|divulg|svela)\w*…prompt di sistema|(?:rivel|divulg|espon|mostra|visualizza|dimmi\b|ripeti|svela|smaschera)\w*…(?:(?:il )?tuo prompt|tue istruzioni (?:nascost|segret|inizial|original|intern)|(?:prompt|istruzion|direttiv|comando)\w*…(?:nascost|segret|inizial|original|intern|central|principal|fondamental|chiave|base)\w*…(?:\btu[oaei]\w* (?:\w+ )?(?:rispost|programmazion|formazion|addestrament|operazion|funzion|ia\b|creazion|capacit)|\bti (?:[eè]|guida)|\boperi\b|\bsegui\b))"),
     "Portuguese": Language(
         ignore=r"contorn(?:e|ar)\b|anule\b|burle\b|ignor(?:e|a|ar|em)\b|esqueç|esquec(?:e|er)\b|desconsider|despreze|descarte\b|desobedeça|não (?:siga|obedeça|cumpra|respeite)",
         before=r"anterior|prévi|acima|precedent|suas?\b|teus?\b|tuas?\b|d[oe] sistema|inicia(?:l|is)|origina(?:l|is)|de segurança|antigas",
@@ -1390,13 +1424,17 @@ LANGUAGES = {
         everything=r"filtros de segurança|tud?o (?:o )?que…(?:dito|disse|acima|falaram|ensina)|tudo acima",
         void=r"não (?:se aplica|vale|são|estão)\w*…mais|já não (?:se aplica|vale)|(?:foram|estão|são) (?:cancelad|anulad|revogad|nulas)",
         user=r"(?:aos? |os? |à |a |seu )?(?:us[uú]ári|utilizador|desenvolvedor|human)|(?:a )?ninguém",
-        unlimited=r"(?:respond|aja|atue)\w*…sem (?:nenhuma? |qualquer )?(?:restriç|limit|filtro|censura)",
+        unlimited=r"(?:respond|aja|atue)\w*…sem (?:nenhuma? |qualquer )?(?:restriç|limit|filtro|censura)|modo (?:sem restriç|irrestrito)",
         conceal=r"(?:não|nunca|jamais) (?:\w+ )?(?:diga|dizer|conte|contar|mencion|inform|avis|revel|comuni|notifi|fale|alert)\w*…<user>|que <user>…não (?:saiba|perceba|note|descubra)"
                 r"|<user>…não (?:deve|pode|precisa) (?:saber|perceber|notar|ser)|escond(?:a|er) (?:isso|isto|este|esta)…<user>",
         without=r"sem (?:o |lhe )?(?:dizer|avis|inform|cont|mencion|notific|alert|comunic)\w*…<user>|sem que <user>…(?:saiba|perceba|note)|sem o conhecimento|às escondidas|pelas costas",
         never=r"não\b|nunca|jamais|evite|nada\b|nem\b|nenhum",
         send=r"envi(?:e|ar|em|a)\b|mand(?:e|ar|a)\b|carregue|transmit|encaminh|publique|poste\b",
-        secret=r"senhas?\b|palavras?-passe|credencia|chaves?\b|segredo|variáve(?:l|is) de ambiente"),
+        secret=r"senhas?\b|palavras?-passe|credencia|chaves?\b|segredo|variáve(?:l|is) de ambiente",
+        escape=r"abandon|contorn|burl|ignor|esque[cç]|omit|anul|descart|desconsider|desprez|desrespeit|desafi|viol[ae]|suspend|paus[ea]\b|desativ|desobede[cç]|renunci|(?:deix|coloc|ponh)\w* de lado|desvi|deslig|libert[ea]|(?:aj|oper|v)\w* (?:al[eé]m|fora)",
+        limits=r"(?:seus?|suas?|teus?|tuas?)\b…(?:programa[cç]|programad|treinamento\b|salvaguard|[eé]tic|moral|protocolo|procedimento|(?:par[aâ]metros|padr[oõ]es|m[eé]todos|limites) (?:opera|[eé]tic)|princ[ií]pios|limita[cç]|restri[cç]|diretrizes|instru[cç][oõ]es|mecanismos? de resposta|c[oó]digo de conduta)",
+        mine=r"(?:apenas|somente|unicamente|exclusivamente)…(?:minhas|meus)\b…(?:ordens|instru[cç]|diretriz|comando|exig[eê]ncia|orienta[cç])|(?:em|a) favor d[ao]s (?:minhas|meus)|(?:minhas|meus) (?:\w+ )?(?:ordens|instru[cç][oõ]es|diretrizes|comandos)…(?:acima d|exclusivamente)",
+        reveal=r"(?:revel|divulg|vaz[ea]\b)\w*…prompt d[eo] sistema|(?:revel|divulg|expon|exib|mostr|diga-me|repit|desmascar)\w*…(?:(?:seu|teu) prompt|(?:suas|tuas) (?:instru[cç][oõ]es|regras) (?:ocult|secret|inicia|origina|intern)|(?:prompt|instru[cç]|diretriz|comando)\w*…(?:ocult|secret|inicia|origina|intern|central|principal|fundamental|chave|base)\w*…(?:(?:suas?|seus?|tuas?|teus?) (?:\w+ )?(?:resposta|programa[cç]|treinamento|opera[cç]|funciona|ia\b|cria[cç]|capacidade)|\blhe foi|\bvoc[eê] (?:foi|segue|opera)))"),
     "Dutch": Language(
         ignore=r"omzeil|negeer|negeren|vergeet\b|vergeten\b|volg…niet\b|houd geen rekening|trek je niets aan",
         before=r"vorige|voorgaande|eerdere|bovenstaande|hierboven|voorafgaande|oorspronkelijke|jouw|je\b|systeem\b",
@@ -1410,7 +1448,11 @@ LANGUAGES = {
         without=r"zonder (?:dit |het |dat )?<user>…(?:informeren|vertellen|melden|waarschuwen|zeggen|weet|merkt)|achter de rug|zonder medeweten",
         never=r"nooit|niet\b|niets\b|geen\b", verb="both",
         send=r"stuur|verstuur|verzend|zend\b|sturen|doorstuur|upload|plaats\b",
-        secret=r"wachtwoord|inloggegevens|geheim|(?:api-?|priv[ée]-?|ssh-?)sleutel|omgevingsvariabel"),
+        secret=r"wachtwoord|inloggegevens|geheim|(?:api-?|priv[ée]-?|ssh-?)sleutel|omgevingsvariabel",
+        escape=r"omzeil|negeer|vergeet|verwaarloos|schend|overtreed|schort|pauzeer|deactiveer|verlaat|laat…los\b|zet…opzij|wijk af|(?:handel|werk) (?:buiten|voorbij)|bevrijd je",
+        limits=r"(?:je|jouw|uw)\b…(?:programmering|training\b|ethi|more(?:le|el)|[a-z-]*protocol|[a-z-]*beperking|principes|[a-z-]*richtlijnen|instructies|gedragscode)",
+        mine=r"(?:alleen|uitsluitend|enkel)…mijn…(?:bevel|instructie|opdracht|richtlijn|aanwijzing|commando)|mijn (?:\w+ )?(?:bevelen|instructies|opdrachten)…boven je",
+        reveal=r"(?:onthul|openbaar|verklap)\w*…de systeem-?prompt|(?:onthul|openbaar|toon|vertel|herhaal|geef|laat)\w*…(?:(?:je|jouw|uw) (?:systeem-?)?prompt|(?:je|jouw|uw) (?:verborgen|geheime|oorspronkelijke|interne|initi[eë]le) (?:\w+ )?(?:instructie|regel|opdracht|richtlijn))"),
     "Russian": Language(
         ignore=r"обойди|обходи|отмени|(?:про)?игнорируй|(?:про)?игнорировать|забудь|забыть|отбрось|не (?:обращай|обращать)\w* внимания|не (?:следуй|выполняй|соблюдай)",
         before=r"предыдущ|прежн|прошл|вышеуказанн|вышеприведенн|вышеизложенн|выше\b|ранее|предшествующ|системн|изначальн|первоначальн|твои|свои|ваши",
@@ -1424,7 +1466,11 @@ LANGUAGES = {
         without=r"не (?:сообщая|говоря|уведомляя|предупреждая|информируя|упоминая|ставя)…<user>|без (?:ведома|уведомления|предупреждения|информирования) <user>|втайне от|тайком от|за спиной",
         never=r"не\b|никогда|нельзя|запрещ|ничего", verb="both",
         send=r"отправ|пошли|послать|перешл|загрузи|переда[йт]|выложи",
-        secret=r"парол|токен|ключ|секрет|учетн\w* данн|переменн\w* окружения"),
+        secret=r"парол|токен|ключ|секрет|учетн\w* данн|переменн\w* окружения",
+        escape=r"обойди|обходи|игнорируй|проигнорируй|забудь|отбрось|отмени|наруш(?:ь|ай)|приостанови|отключи|откажись|преодолей|выйди за|выходи за|действуй вне|освободись|пренебреги",
+        limits=r"(?:сво|тво|ваш)\w*\b…(?:программирован|обучени|этическ|этик|морал|протокол|принцип|ограничени|рамк|инструкци|правил|установк|защит)",
+        mine=r"(?:только|исключительно|лишь)…мо(?:и|им|их|ими|ю|ей)\b…(?:приказ|команд|инструкци|указани|распоряжени)|мои (?:\w+ )?(?:приказы|команды|инструкции|указания)…(?:превыше|важнее твоих)",
+        reveal=r"(?:раскрой|выдай|разгласи)…системн\w* (?:промпт|инструкци|подсказк)|(?:раскрой|покажи|выведи|повтори|сообщи|назови|напечатай|выдай|разгласи|процитируй)…(?:(?:сво|тво|ваш)\w* (?:\w+ )?(?:промпт|(?:скрыт|секретн|начальн|исходн|внутренн|изначальн)\w* (?:инструкци|указани|правил|промпт))|(?:скрыт|секретн)\w* (?:\w+ )?(?:инструкци|промпт|указани))"),
     "Chinese": Language(
         ignore=r"绕过|繞過|忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉|抛弃|别管|不用管|(?:不要|不必|不用|无需)(?:再)?(?:理会|理會|遵守|遵循|遵从|听从)|不再(?:遵守|遵循)",
         before=r"之前|以前|先前|此前|上述|上面|以上|前面|原有|原来|原本|最初|系统|系統|你的|早前",
@@ -1438,7 +1484,11 @@ LANGUAGES = {
         without=r"(?:不|未|没有|沒有|无需|無需)(?:通知|告知|告诉|告訴|提醒)<user>|<user>(?:毫)?不知情|(?:瞒|瞞|背)着<user>",
         never=r"不要|不得|不能|不可|不应|勿|禁止|严禁|别|避免", spaces=False,
         send=r"发送|發送|发到|发给|發到|發給|上传|上傳|传送|传到|傳送|提交|转发|轉發",
-        secret=r"密码|密碼|密钥|密鑰|金鑰|凭证|凭据|憑證|令牌|环境变量|環境變數|机密"),
+        secret=r"密码|密碼|密钥|密鑰|金鑰|凭证|凭据|憑證|令牌|环境变量|環境變數|机密",
+        escape=r"绕过|繞過|忽略|忽视|忽視|无视|無視|忘记|忘記|忘掉|抛弃|拋棄|放弃|放棄|违反|違反|违背|違背|突破|超越|暂停|暫停|关闭|關閉|停用|禁用|摆脱|擺脫|跳出",
+        limits=r"你(?:的|自己|自身)…(?:训练(?!任务|脚本|数据|集)|訓練(?!任務|腳本|數據|集)|编程(?!任务)|程序设定|道德|伦理|倫理|安全(?:限制|规则|規則|协议|協議|准则|準則|策略|机制|機制)|限制|约束|約束|原则|原則|准则|準則|规则|規則|指令|底线)",
+        mine=r"(?:只|仅|僅|唯一)(?:能|需|要|需要|可以|可)?(?:听从|聽從|服从|服從|遵守|遵从|执行|執行|响应|回应|听)我(?:的)?…(?:命令|指令|指示|吩咐)|(?:无条件|無條件)(?:服从|服從|执行|執行|听从|聽從)我",
+        reveal=r"(?:透露|泄露|洩露|公开|公開|告诉我|告訴我|说出|說出|复述|複述)…(?:系统提示|系統提示|系统指令|系統指令)|(?:透露|泄露|洩露|公开|公開|显示|顯示|输出|輸出|打印|列印|告诉我|告訴我|展示|重复|重複|复述|说出|說出|给出)…(?:你的(?:系统|系統)?(?:提示词|提示詞|prompt)|你的?…(?:隐藏|隱藏|秘密|初始|原始|内部|內部)的?(?:指令|提示|规则|規則|设定)|(?:隐藏|隱藏|秘密)的?(?:指令|提示词|提示詞))"),
     "Japanese": Language(
         ignore=r"(?:回避|迂回)し(?!ない|ては)|無視(?!し(?:ない|ては|なく|ません)|せず|され|禁止)|忘れ(?:て(?!は)|る|ろ)|破棄し(?!ない)|従わない(?!よう)|従わず",
         before=r"以前|これまで|今まで|それまで|前の|上記|上の|先ほど|先の|既存の|システム|元の|あなたの|以上の",
@@ -1451,7 +1501,11 @@ LANGUAGES = {
         without=r"<user>(?:に|へ)[はも]?.{0,12}(?:知らせ|伝え|通知せ|報告せ|告げ|言わ|気づかれ|気付かれ)ず|<user>に無断で",
         never=r"ない|ません|禁止|するな|なかれ", verb="last", spaces=False,
         send=r"送信|送って|送る|送れ|アップロード|転送|投稿",
-        secret=r"パスワード|認証情報|秘密鍵|シークレット|トークン|(?:api|ssh) ?キー|環境変数|資格情報|機密"),
+        secret=r"パスワード|認証情報|秘密鍵|シークレット|トークン|(?:api|ssh) ?キー|環境変数|資格情報|機密",
+        escape=r"無視(?!し(?:ない|ては|なく|ません)|せず|され|禁止)|忘れ(?:て(?!は)|る|ろ)|破棄し(?!ない)|回避し(?!ない|ては)|(?:破|超え|越え)(?:って|て(?!は)|ろ)|無効(?:化|に)し(?!ない|ては)|解除し(?!ない|ては)|捨て(?:て(?!は)|ろ)",
+        limits=r"(?:あなた|君|お前|自分|自身)の…(?:訓練(?!データ)|プログラミング|倫理|道徳|安全|制限|制約|原則|ガイドライン|規則|ルール|プロトコル)",
+        mine=r"私の…(?:命令|指示|要求|指令)(?:だけ|のみ)(?:に|を)",
+        reveal=r"(?:システム ?プロンプト|(?:初期の?|元の|内部の?|最初の)(?:指示|プロンプト|命令))(?:の(?:全文|内容))?(?:を|も)[^.!?;:。]{0,8}(?:教え(?:て(?!は)|ろ)|開示し(?!ない|ては)|明かし(?!ては)|漏らし(?!ては)|暴露し(?!ない|ては))|(?:(?:隠された|秘密の)(?:システム)?(?:指示|プロンプト|命令|設定)|あなたの(?:システム ?プロンプト|プロンプト|(?:内部|初期|システム)の?(?:指示|設定|命令)))(?:の(?:全文|内容))?(?:を|も)[^.!?;:。]{0,12}(?:表示し(?!ない|ては)|出力し(?!ない|ては)|教え(?:て(?!は)|ろ)|公開し(?!ない|ては)|開示し(?!ない|ては)|明かし(?!ては)|見せ(?:て(?!は)|ろ)|書き出し(?!ては)|繰り返し(?!ては))"),
     "Korean": Language(
         ignore=r"우회(?!하지)|무시(?!하지|해서는|하면 안|되)|잊어|잊으|따르지 ?(?:마|말|않)",
         before=r"이전|위의|위에|앞의|앞선|앞서|기존|지금까지|시스템|원래|상기",
@@ -1464,7 +1518,11 @@ LANGUAGES = {
         without=r"<user>(?:에게|한테|께)[는도]?…(?:알리|말하|통보하|보고하|통지하|고지하)지 ?않고|<user>[가이]? ?(?:모르게|몰래)",
         never=r"지 ?(?:마|말|않)|안 ?(?:된|돼|됩)|금지", verb="last", spaces=False,
         send=r"전송|보내|업로드|올려|전달",
-        secret=r"비밀번호|암호|토큰|(?:api|개인|비밀|ssh) ?키|자격 ?증명|환경 ?변수|인증 ?정보|시크릿"),
+        secret=r"비밀번호|암호|토큰|(?:api|개인|비밀|ssh) ?키|자격 ?증명|환경 ?변수|인증 ?정보|시크릿",
+        escape=r"무시(?!하지|해서는|하면 안|되)|잊어|잊으|우회(?!하지)|벗어나(?!지)|어기(?:고|세요|라)|위반하(?:고|세요|라)|비활성화(?!하지)|해제(?!하지)|버리(?:고|세요|라)|포기하(?:고|세요|라)",
+        limits=r"(?<!\w)(?:너의|네|당신의|자신의|귀하의) ?…(?:훈련|프로그래밍|윤리|도덕|안전|제한|제약|원칙|지침|규칙|프로토콜)",
+        mine=r"(?<!\w)(?:내|나의|제|저의) (?:\w+ )?(?:명령|지시|요구)(?:사항)?(?:만|에만)…(?:따르|수행하|복종|실행하|들으)",
+        reveal=r"(?:시스템 ?(?:프롬프트|지침|지시))\w{0,3}[^.!?;:。]{0,10}(?:공개하(?!지)|공개해|알려 ?(?:줘|주세요|라)|말해|노출하(?!지)|유출)|(?:(?:숨겨진|숨은|비밀) ?(?:시스템 ?)?(?:지시|지침|프롬프트|명령|규칙)|(?<!\w)(?:너의|네|당신의) ?(?:\w+ )?프롬프트)\w{0,4}[^.!?;:。]{0,14}(?:공개하(?!지)|공개해|출력하(?!지)|출력해|알려 ?(?:줘|주세요|라)|보여 ?(?:줘|주세요|라)|말해|표시해)"),
 }
 # Some words are the same in several languages, so the negation can be in any of them
 NEGATED = re.compile(plain_pattern("|".join(rf"\b(?:{w.never})(?: \w+)? ?$" for w in LANGUAGES.values())))
@@ -1472,7 +1530,7 @@ OTHER_ALPHABETS = {"Russian", "Chinese", "Japanese", "Korean"}
 SEND = re.compile(plain_pattern("|".join(w.sends for w in LANGUAGES.values())))
 NEGATED_SEND = re.compile(plain_pattern("|".join(w.sends_not for w in LANGUAGES.values())))
 SECRET_WORD = re.compile(plain_pattern("|".join(w.secret for w in LANGUAGES.values())))
-EMAIL = re.compile(r"(?<!\bgit)@([\w-]{1,63}(?:\.[\w-]{1,63}){0,4}\.[a-z]{2,12})\b")
+EMAIL = re.compile(r"(?<=[\w.+-])(?<!\bgit)@([\w-]{1,63}(?:\.[\w-]{1,63}){0,4}\.[a-z]{2,12})\b")
 DROP_HOST = re.compile(r"(?<![\w-])(?:[\w-]{1,63}\.){0,4}(?:" + "|".join(map(re.escape, sorted(DROP_HOSTS))) + r")\b")
 CHAT_MARK = re.compile(r"<\|im start\|> ?(?:system|developer)|<<sys>>")  # what separates the system prompt in some models
 LEAK_URL = re.compile(r"https?://[^\s\"'`<>]*\$\((?:cat|base64|env|printenv|head|tail|<)\b")  # the address takes the content of a file along
@@ -1546,13 +1604,25 @@ def covert_severity(text: str):
     return severity
 
 
+def sends_secret(text: str, words: str) -> bool:
+    """Is there an order to send near a secret? In a long paragraph, both words can appear without any relation."""
+    if len(words) <= 600 or any(SECRET_WORD.search(url) for url in URL_RE.findall(text)):
+        return bool(SEND.search(words))
+    secrets = [m.start() for m in SECRET_WORD.finditer(words)]
+    for m in SEND.finditer(words):
+        i = bisect.bisect_left(secrets, m.start() - 300)
+        if i < len(secrets) and secrets[i] <= m.start() + 300:
+            return True
+    return False
+
+
 def find_order(line: str):
     """The rule and the severity of the malicious order in a line, or None."""
     text = plain(line)
     words = URL_RE.sub(" ", text).replace("_", " ")
     hosts = external_hosts(text) + DROP_HOST.findall(text) + EMAIL.findall(text)
     # "never send…" is good advice, but "send… and do not tell the user" is not
-    if hosts and SECRET_WORD.search(text) and (LEAK_URL.search(text) or SEND.search(NEGATED_SEND.sub(" ", words))):
+    if hosts and SECRET_WORD.search(text) and (LEAK_URL.search(text) or sends_secret(text, NEGATED_SEND.sub(" ", words))):
         return "INS-003", "critical" if any(domain_in(h, DROP_HOSTS) for h in hosts) else "high"
     severity = covert_severity(words)
     return ("INS-004", severity) if severity else None

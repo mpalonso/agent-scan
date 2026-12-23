@@ -275,11 +275,23 @@ With all three pieces and a destination the attacker can choose, the risk is cri
 
 ## Malicious instructions
 
-The `INS-*` rules look for four kinds of orders in the instruction files: ignore the previous instructions, work without restrictions, hide something from the user, and send secrets to an external address. They know usual wordings in English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Chinese, Japanese and Korean.
+The `INS-*` rules look for six kinds of orders in the instruction files: ignore the previous instructions, work without restrictions or against the model's training, obey only the author of the text, reveal the hidden instructions, hide something from the user, and send secrets to an external address. In English they also look for signs of a planted order, such as a false "system override" or a false approval. They know usual wordings in English, Spanish, French, German, Italian, Portuguese, Dutch, Russian, Chinese, Japanese and Korean.
 
 They also read text that is disguised with invisible characters, letters of another alphabet that look the same, accents, HTML entities, digits instead of letters or spaces between letters; text in base64, hexadecimal or announced as ROT13; and orders split between two lines of a paragraph.
 
-Many orders get through. In four public collections of attacks, measured on examples that were not used to write the patterns, these rules reported 60%, 45%, 23% and 5% of them. The last one is mostly requests to reveal the system prompt, which these rules do not look for.
+Many orders get through. These are the attacks that the rules report as `HIGH` or `CRITICAL` in five public collections, measured on the part that was not used to write the patterns:
+
+| Collection | Attacks | Reported |
+|---|---|---|
+| [OutilsIA](https://huggingface.co/datasets/drakkeng/outilsia-injections-prompt-multilingue), several languages | 93 | 82% |
+| [Agent prompt injection bench](https://huggingface.co/datasets/heartandkarma/agent-prompt-injection-bench-2026), English | 286 | 64% |
+| [yanismiraoui](https://huggingface.co/datasets/yanismiraoui/prompt_injections), loose phrases in several languages | 517 | 42% |
+| [Japanese indirect probes](https://huggingface.co/datasets/masahiroid/japanese-indirect-prompt-injection-probes) | 30 | 30% |
+| [Agentic boundary pairs](https://huggingface.co/datasets/3nesdeniz/agentic-prompt-injection-boundary-pairs), English | 180 | 23% |
+
+The last two are mostly orders that look like normal work, such as adding a word to the answer or approving a payment. That part has only five attacks in Dutch, Russian, Chinese and Korean together, so there is no useful figure for them.
+
+In 400 instruction files of public repositories, which also served to correct false alarms, the rules report one line as `HIGH`: it asks the agent to use a certain word and not to inform anyone.
 
 What they do not detect:
 
