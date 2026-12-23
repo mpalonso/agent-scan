@@ -327,7 +327,7 @@ It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or la
 
 The guard reads a command as a shell does, so it does not stop one that only mentions a secret: `ls -la .env`, `git commit -m "Ignore .env"`, `grep -v .env`, `tar --exclude=.env`, or the text of a note. Creating a `.env` that does not exist and reading a `.pem` that only has certificates are normal work too. `tests/guard_commands.py` lists the everyday commands that must pass and the ones that must not.
 
-On Linux, each command runs in a sandbox where these files cannot be opened, however the command is written:
+On Linux, each command and each local MCP server runs in a sandbox where these files cannot be opened, however the command is written:
 
 - The files with secrets of the project, with the same names that the scanner uses: `.env`, `*.pem`, `credentials.json` and others.
 - The copies of those files in the git history, the index, the stash and the reflog. The repository itself does not change.
@@ -364,11 +364,26 @@ List the commands you trust in `~/.agent-guard/config.json`:
 
 In Claude Code, a command that you approve when the guard asks can also see the secrets, once.
 
+MCP servers that run on your computer are commands too, in both agents. One that needs a credential from your home folder, or that starts with `docker run`, only works if it is in `allow`, such as `docker run -i --rm mcp/fetch`.
+
+### Repositories that turn it off
+
+Claude Code lets a project turn off your hooks, and opencode lets it remove or forbid your plugins. The guard gives no warning when that happens. The scanner reports it (`PER-009`, of medium severity, so `--fail-on high` does not stop at it).
+
+To prevent it, put the guard in the settings of the computer, which a project cannot change. `install` and `check` show the exact command for each agent, which needs `sudo` and does this:
+
+```bash
+python3 agent_guard.py managed --agent claude     # goes in /etc/claude-code/managed-settings.json
+python3 agent_guard.py managed --agent opencode   # goes in /etc/opencode/opencode.json
+```
+
+These settings apply to everyone who uses the computer, and point to the guard in your home folder: use them only if nobody else works on it. Take them out before you uninstall the guard, or Claude Code will block every action.
+
 ### What it does not stop
 
-- **A repository that turns it off.** Claude Code lets a project turn off your hooks, and opencode lets it remove your plugins. The guard gives no warning when that happens. The scanner reports both (`PER-009`, of medium severity, so `--fail-on high` does not stop at it): scan a repository before you open it. For Claude Code, an administrator can prevent it: `python3 agent_guard.py managed` prints the settings to save, on Linux, in `/etc/claude-code/managed-settings.json`. The guard has nothing similar for opencode.
-- **An agent of opencode that insists.** A disguised command can create an `opencode.json` that removes the guard, if the project does not have that file. When it exists, commands cannot change it.
-- **MCP servers of opencode.** They run outside the sandbox. The guard only checks the values that the agent sends them. To hide the secrets from a server, start it with `["/home/you/.agent-guard/agent-guard-shell", "-c", "the command of the server"]`. That program only exists where the guard hides the secrets. Those of Claude Code are already inside, and one that needs a credential from your home folder must be in `allow`.
+- **A repository that turns it off, until you [protect the guard](#repositories-that-turn-it-off).** The same goes for an agent of opencode that insists: a disguised command can create an `opencode.json` that removes the guard, if the project does not have that file.
+- **Code of the repository that opencode loads by itself**: its plugins, language servers and formatters run outside the sandbox. The scanner reports them.
+- **What appears after an MCP server started.** The secrets are hidden from a server when it starts, so it can read a `.env` or a commit created later. Restart opencode to hide them.
 - **What you share yourself**, such as `@.env` in a message, and the secrets that a command you approve prints.
 - **Secrets the guard does not know**: environment variables, files with other names, copies made before you installed it, git objects that no commit, stash or reflog reaches, other repositories inside the project, and secrets already pushed to a server. Change any secret that reached the git history.
 - **Programs that were already running** and accept orders in other ways, such as an editor.

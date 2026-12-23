@@ -35,7 +35,8 @@ class Base(unittest.TestCase):
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "LC_ALL": "C.UTF-8"}
         data = self.home / ".agent-guard"
         for name, value in {"HOME": self.home, "DATA": data, "CLAUDE_FILE": self.home / ".claude/settings.json",
-                            "PLUGIN_FILE": self.home / ".config/opencode/plugins/agent-guard.js"}.items():
+                            "PLUGIN_FILE": self.home / ".config/opencode/plugins/agent-guard.js",
+                            "MANAGED": {agent: self.home / "etc" / agent / "settings.json" for agent in g.MANAGED}}.items():
             patch = mock.patch.object(g, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -173,6 +174,15 @@ class Answers(Base):
             text = f"source /h/snapshot-bash-1.sh || true && eval {g.shlex.quote(command)} < /dev/null && pwd -P >| /tmp/c"
             self.assertEqual(g.original_command(text), command)
 
+    def test_servers_of_opencode_run_in_the_sandbox(self):
+        self.put("config.json", {"allow": ["docker run *"]}, g.DATA)
+        self.put("state/approvals.json", [g.digest("node server.js")], g.DATA)  # an answer about a command is not one about a server
+        for command, expected in ((["node", "server.js"], ["bwrap", "--", "node", "server.js"]), (["npx", "-y", "a b"], ["bwrap", "--", "npx", "-y", "a b"]),
+                                  (["docker", "run", "-i", "image"], ["docker", "run", "-i", "image"])):
+            with self.subTest(command), mock.patch.object(g, "sandbox", return_value=["bwrap", "--"]), mock.patch.object(g.os, "execvp") as run:
+                g.run_shell(["--server", *command])
+                run.assert_called_once_with(expected[0], expected)
+
     def test_an_error_does_not_answer(self):
         done = subprocess.run([sys.executable, str(ROOT / "agent_guard.py"), "claude"], input="{", text=True, capture_output=True, env=self.env)
         self.assertNotEqual(done.returncode, 0)
@@ -263,6 +273,12 @@ class Hidden(Base):
             with self.subTest(command):
                 self.assertHidden(command)
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")
+
+    def test_server_of_opencode(self):
+        done = subprocess.run([sys.executable, "-I", str(ROOT / "agent_guard.py"), "shell", "--server", "sh", "-c", "echo started; cat .e*"],
+                              cwd=self.dir, env=self.env, capture_output=True, text=True)
+        self.assertIn("started", done.stdout)
+        self.assertNotIn(SECRET, done.stdout)
 
     def test_from_another_folder(self):
         self.put("state/folders.json", [str(self.dir)], g.DATA)
@@ -420,6 +436,41 @@ class Installation(Base):
                     g.main(["uninstall"])
                 self.assertEqual(json.loads(g.CLAUDE_FILE.read_text()), before)
                 self.assertFalse(g.DATA.exists() or g.PLUGIN_FILE.exists())
+
+    def managed(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            g.main(["managed", *args])
+        return out.getvalue()
+
+    def test_settings_that_a_project_cannot_change(self):
+        with self.assertRaises(SystemExit):
+            self.managed("--agent", "opencode")
+        out = self.install()[1]
+        for agent in g.MANAGED:
+            with self.subTest(agent):
+                self.assertIn(f"sudo tee {g.MANAGED[agent]}", out)
+                self.assertFalse(g.is_managed(agent))
+                self.put(g.MANAGED[agent], self.managed("--agent", agent))
+                self.assertTrue(g.is_managed(agent))
+        self.assertNotIn("sudo", self.install()[1])
+        folder = g.plugin_folder()
+        self.assertEqual((folder / "index.js").read_text(), g.PLUGIN_FILE.read_text())
+        self.assertEqual(json.loads(g.MANAGED["opencode"].read_text()),
+                         {"plugins": [str(folder)], "policies": [{"action": "plugin.use", "resource": str(folder), "effect": "allow"}]})
+        with redirect_stdout(io.StringIO()) as out:
+            g.main(["uninstall"])
+        self.assertIn(str(g.MANAGED["claude"]), out.getvalue())
+
+    def test_managed_settings_that_do_not_protect(self):
+        self.install()
+        claude = json.loads(self.managed())
+        for agent, data in (("claude", {**claude, "disableAllHooks": True}), ("claude", {}), ("claude", "{"), ("claude", []),
+                            ("opencode", {"plugins": [str(g.plugin_folder())]}), ("opencode", {"plugins": None})):
+            with self.subTest(agent=agent, data=data):
+                self.put(g.MANAGED[agent], data)
+                self.assertFalse(g.is_managed(agent))
+                self.assertIn("what this command prints", g.how_to_manage(agent))
 
     def test_nothing_changes_without_a_yes(self):
         self.assertEqual(self.install(answer="")[0], 1)

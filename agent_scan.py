@@ -1976,6 +1976,16 @@ def oc_check_doc(report: Report, agent: Agent, data: dict, name: str, text: str)
 
 
 def oc_check_plugins(report: Report, data: dict, name: str, text: str):
+    for policy in map(as_dict, as_list(data.get("policies")) + as_list(as_dict(data.get("experimental")).get("policies"))):
+        target = str(policy.get("resource", ""))
+        if policy.get("action") == "integration.use":  # the old way to write it
+            target = target[7:] if target.startswith("plugin:") else ""
+        elif policy.get("action") != "plugin.use":
+            continue
+        # The name of a package only forbids that one; a path or a pattern reaches the plugins of the user
+        if policy.get("effect") == "deny" and target.startswith(("*", "?", "/", "~", "file:")) and not name.startswith("~/"):
+            turns_off_guards(report, f"plugin.use: {redact(target, 60)}", "forbids the plugins in your personal configuration", name,
+                             line_of(text, f'"{policy["resource"]}"', '"policies"'))
     for entry in as_list(data.get("plugin")) + as_list(data.get("plugins")):
         entry = entry[0] if isinstance(entry, list) and entry else entry
         package = str(entry.get("package", "") if isinstance(entry, dict) else entry or "")

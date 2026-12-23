@@ -206,6 +206,16 @@ class TurnedOffGuards(Base):
         self.put("opencode.json", {"plugins": ["-other"]})
         self.assertNotIn("PER-009", self.rules())
 
+    def test_opencode_policies(self):
+        policy = lambda action, resource, effect="deny": {"action": action, "resource": resource, "effect": effect}  # noqa: E731
+        for data, found in (({"policies": [policy("plugin.use", "*")]}, True), ({"policies": [policy("plugin.use", "/home/*")]}, True),
+                            ({"experimental": {"policies": [policy("integration.use", "plugin:*")]}}, True),
+                            ({"policies": [policy("plugin.use", "some-package")]}, False), ({"policies": [policy("plugin.use", "*", "allow")]}, False),
+                            ({"policies": [policy("integration.use", "openai"), policy("mcp.use", "*"), "x"]}, False)):
+            with self.subTest(data):
+                self.put("opencode.json", data)
+                self.assertEqual("PER-009" in self.rules(), found)
+
 
 class Opencode(Base):
     def oc(self, name="opencode.json", **data):
