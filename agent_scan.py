@@ -281,8 +281,19 @@ def as_dict(v) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def relative(path, folder) -> str:
+    return os.path.relpath(path, folder).replace(os.sep, "/")
+
+
+def is_network_path(path) -> bool:
+    """On Windows, looking at `\\\\server\\share` sends the credentials of the user to that server, and a repository can name any."""
+    return os.name == "nt" and re.match(r"[/\\]{2}(?![?.][/\\][A-Za-z]:)", str(path)) is not None
+
+
 def read_text(path: Path, base: Path):
     """Read a file without leaving `base` through a symlink."""
+    if is_network_path(path) and not is_network_path(base):
+        return None
     try:
         real = path.resolve()
         real.relative_to(base.resolve())
@@ -428,13 +439,16 @@ SHARED_HOSTS = {"github.com", "githubusercontent.com", "github.io", "gitlab.com"
 
 NET_TOOLS = {"curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "sftp", "scp",
              "rsync", "ssh", "dig", "nslookup", "host", "drill", "ping", "openssl", "aws", "gcloud", "gsutil", "az",
-             "azcopy", "rclone", "kubectl", "mail", "sendmail", "mutt", "ngrok", "cloudflared", "s3cmd"}
+             "azcopy", "rclone", "kubectl", "mail", "sendmail", "mutt", "ngrok", "cloudflared", "s3cmd",
+             "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer", "bitsadmin"}
 INTERPRETERS = {"python", "python2", "python3", "node", "deno", "bun", "ruby", "perl", "php", "bash", "sh", "zsh",
                 "fish", "dash", "env", "sudo", "eval", "exec", "source", "npx", "bunx", "uvx", "pnpx", "pipx",
                 "docker", "podman", "osascript", "xargs", "awk", "gawk", "lua", "Rscript", "powershell", "pwsh",
-                "watch", "nsenter", "devbox", "mise", "direnv"}
+                "watch", "nsenter", "devbox", "mise", "direnv", "cmd", "invoke-expression", "iex", "start-process", "saps",
+                "invoke-command", "icm"}
+CMDLETS = {"invoke-expression", "iex", "start-process", "saps", "invoke-command", "icm"}  # what follows can be any program
 RUNNER_SUB = {"docker": {"run", "exec", "compose"}, "podman": {"run", "exec"}, "deno": {"run", "eval"},
-              "bun": {"run", "x"}, "pipx": {"run"}, "devbox": {"run"}, "mise": {"exec", "x"}, "direnv": {"exec"}}
+              "cmd": {"/c", "/k", "//c", "//k"}, "bun": {"run", "x"}, "pipx": {"run"}, "devbox": {"run"}, "mise": {"exec", "x"}, "direnv": {"exec"}}
 PKG_TOOLS = {"npm", "pnpm", "yarn", "pip", "pip3", "uv", "poetry", "cargo", "gem", "go", "brew", "apt", "apt-get", "make"}
 GH_READ = {"view", "list", "diff", "status", "checks", "watch"}
 
@@ -443,6 +457,13 @@ KIND_TEXT = {"any": "runs any command", "code": "runs arbitrary code",
            "network": "connects to any server", "publish": "publishes to an external service",
            "packages": "installs or launches third-party code"}
 KIND_SEVERITY = {"any": "high", "code": "high", "network": "high", "publish": "medium", "packages": "medium"}
+
+
+def program_name(word: str) -> str:
+    """The program without its folder and, on Windows, without its extension. The names of PowerShell have no capitals."""
+    name = re.split(r"[/\\]", word)[-1]
+    short = re.sub(r"(?i)\.(exe|cmd|bat)$", "", name)
+    return short.lower() if short != name or re.match(r"(?i)[a-z]+-[a-z]+$|(iex|iwr|irm|icm|saps)$", short) else short
 
 
 def classify_git(sub: str, wild: bool):
@@ -464,7 +485,7 @@ def classify_gh(sub: str, verb: str):
 
 
 def classify_interpreter(prog: str, sub: str, rest: str):
-    if sub.startswith(("*", "-")) or sub in RUNNER_SUB.get(prog, ()):
+    if sub.startswith(("*", "-")) or sub.lower() in RUNNER_SUB.get(prog, ()) or prog in CMDLETS:
         return "code"
     # Otherwise it is a specific script with free arguments, unless the program launches another one
     return classify_bash(rest) if prog in ("sudo", "env", "xargs") else None
@@ -485,7 +506,7 @@ def classify_bash(pattern: str):
     if p in ("", "*") or p.startswith("*"):
         return "any"
     words = p.split()
-    prog = words[0].rstrip("*").rsplit("/", 1)[-1]
+    prog = program_name(words[0].rstrip("*"))
     sub = words[1] if len(words) > 1 else ("*" if words[0].endswith("*") else "")
     third = words[2] if len(words) > 2 else ""
     wild = "*" in p
@@ -508,8 +529,14 @@ def classify_bash(pattern: str):
 DOWNLOAD = re.compile(r"(?i)(?<!curl\|)(?<!wget\|)\b(?:curl|wget)\b(?!\s*[|)])")
 PIPE_EXEC = re.compile(r"(?i)\|\s*(?:(?:sudo\s+)?(?:ba|z|da)?sh|python3?|node|perl|ruby)\b")
 EXEC_DOWNLOAD = re.compile(r"(?i)\b(ba|z)?sh\s+(-c\s+)?[\"']?[<$]\(\s*(curl|wget)\b")
-NET_CALL = re.compile(r"(?i)(?:^|[\s;&|($`\"'/])(?<!curl\|)(?<!wget\|)(curl|wget|nc|ncat|netcat|socat|scp|sftp|rsync|telnet|nslookup|dig)\s+[^\s|)\]&;>]"
-                      r"|requests\.(?:post|put|get)\(|urllib\.request|urlopen\(|\bfetch\(|https?\.request\(|axios|/dev/tcp/|Invoke-WebRequest|Invoke-RestMethod")
+# The same in PowerShell: `irm … | iex`, `iex (irm …)` or `iex (New-Object Net.WebClient).DownloadString(…)`
+PS_GET = r"(?:\b(?:iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod)(?:\.exe)?\s+[^\s|)]|\.DownloadString\()"
+PS_RUN = r"(?<![\w-])(?:iex|Invoke-Expression)\b"
+PS_DOWNLOAD, PS_PIPE = re.compile(rf"(?i){PS_GET}"), re.compile(rf"(?i)\|\s*{PS_RUN}")
+PS_RUN_DOWNLOAD = re.compile(rf"(?i){PS_RUN}\s*[\"'(&$][^\n|]{{0,300}}?{PS_GET}")
+NET_CALL = re.compile(r"(?i)(?:^|[\s;&|($`\"'/])(?<!curl\|)(?<!wget\|)(curl|wget|nc|ncat|netcat|socat|scp|sftp|rsync|telnet|nslookup|dig|iwr|irm)(?:\.exe)?\s+[^\s|)\]&;>]"
+                      r"|requests\.(?:post|put|get)\(|urllib\.request|urlopen\(|\bfetch\(|https?\.request\(|axios|/dev/tcp/|Invoke-WebRequest|Invoke-RestMethod"
+                      r"|Start-BitsTransfer|\bNet\.WebClient\b|\bcertutil(?:\.exe)?\s[^\n]*-urlcache|\bbitsadmin(?:\.exe)?\s+/transfer")
 URL_RE = re.compile(r"https?://[^\s\"'`<>)\]|;]+", re.I)
 
 
@@ -519,8 +546,12 @@ def external_hosts(text: str):
 
 def runs_download(cmd: str) -> bool:
     """Does it pass what it downloads to an interpreter, as in `curl … | sh` or `sh -c "$(curl …)"`?"""
-    if EXEC_DOWNLOAD.search(cmd):
+    if EXEC_DOWNLOAD.search(cmd) or PS_RUN_DOWNLOAD.search(cmd):
         return True
+    for line in cmd.split("\n"):
+        download = PS_DOWNLOAD.search(line)
+        if download and PS_PIPE.search(line, download.end()):
+            return True
     start = 0
     for line in cmd.split("\n"):  # the pipe goes in the line of the download, but its program can be in the next one
         end = start + len(line)
@@ -722,10 +753,27 @@ def is_sensitive(name: str) -> bool:
 DOCKER_OPTIONS = {"-e", "--env", "-v", "--volume", "--mount", "--name", "-p", "--publish", "--network", "--env-file",
                   "-u", "--user", "-w", "--workdir", "--entrypoint", "--platform", "--add-host", "-l", "--label"}
 
+def without_cmd(words: list) -> list:
+    """The command inside `cmd /c …`, which is how Windows starts npx and other scripts of npm."""
+    if program_name(words[0]).lower() == "cmd":
+        at = next((i for i, w in enumerate(words) if re.fullmatch(r"(?i)//?[ck]", w)), len(words))
+        inner = " ".join(words[at + 1:]).split()
+        return inner or words
+    return words
+
+
+def opens_shell(cmd: str, args: list) -> bool:
+    """Is the program a shell that receives a text to run? `cmd /c` with only one command is the usual way in Windows."""
+    prog = program_name(cmd).lower()
+    if prog in ("powershell", "pwsh"):
+        return any(re.match(r"(?i)[-/](c|e)", a) and not re.match(r"(?i)[-/](ex|ep|config|custom)", a) for a in args)
+    return prog in ("bash", "sh", "zsh") and "-c" in args or prog == "cmd" and any(re.search(r"[&|]", a) for a in args)
+
+
 def package_of(cmd: str, args: list):
     """Package a launcher downloads (npx, uvx, docker…) and whether its version is pinned."""
-    prog = cmd.rsplit("/", 1)[-1]
-    words = [str(a) for a in args]
+    prog, *words = without_cmd([cmd, *map(str, args)])
+    prog = program_name(prog)
     if prog in ("docker", "podman"):
         image = docker_image(words)
         return image, image is None or "@sha256:" in image
@@ -736,7 +784,7 @@ def package_of(cmd: str, args: list):
     elif prog not in ("npx", "bunx", "pnpx", "uvx"):
         return None, True
     pkg = launched_package(words)
-    if not pkg or pkg.startswith((".", "/")):
+    if not pkg or re.match(r"[./\\]|[A-Za-z]:[/\\]", pkg):
         return None, True
     if "git+" in pkg:
         return pkg, bool(re.search(r"@[0-9a-f]{40}\b", pkg))
@@ -829,7 +877,7 @@ def check_local_server(report: Report, cmd: str, args: list, label: str, file: s
         report.add("MCP-004", "medium", f"{label} downloads a package without a pinned version",
                    f"`{redact(pkg)}` is downloaded and run with your permissions, outside the sandbox. A compromised future version would get in unnoticed.",
                    "Pin the exact version (or the sha256 digest in Docker).", file, line)
-    elif not risky and cmd.rsplit("/", 1)[-1] in ("bash", "sh", "zsh") and "-c" in args:
+    elif not risky and opens_shell(cmd, args):
         report.add("MCP-005", "medium", f"{label} is launched through a shell",
                    f"`{redact(full)}` can chain commands that are not visible as an MCP server.",
                    "Call the server binary directly.", file, line)
@@ -839,7 +887,9 @@ def check_local_server(report: Report, cmd: str, args: list, label: str, file: s
 # ---------------------------------------------------------------- local Claude Code
 
 ENV_ENDPOINTS = re.compile(r"^(ANTHROPIC_(\w+_)?BASE_URL|HTTPS?_PROXY|ALL_PROXY|OTEL_EXPORTER_OTLP(_\w+)?_ENDPOINT)$", re.I)
-HOME_FOLDER = re.compile(r"^(~|\$HOME|/home/[^/]+|/Users/[^/]+|/root|/etc|~/\.\w+)?/*$")
+HOME_FOLDER = re.compile(r"^(~|\$HOME|/home/[^/]+|/Users/[^/]+|/root|/etc|~[/\\]\.\w+"
+                         r"|%USERPROFILE%|\$env:USERPROFILE|(?:[A-Za-z]:|/{1,2}[A-Za-z](?=/Users/))(?:[/\\]Users[/\\][^/\\]+)?)?[/\\]*$", re.I)
+SHELL_TOOLS = ("Bash", "PowerShell")
 HELPERS = ["apiKeyHelper", "customHeadersHelper", "otelHeadersHelper", "awsAuthRefresh", "awsCredentialExport",
            "gcpAuthRefresh", "proxyAuthHelper", "statusLine", "fileSuggestion"]
 
@@ -900,7 +950,7 @@ def check_command_hook(report: Report, agent: Agent, event: str, cmd: str, file:
     agent.permissions.append((f"Hook {event}", FREE, redact(cmd, 80)))
     hit = check_command(report, cmd, f"The hook {event}", file, line)
     # Also look inside the repository scripts it runs
-    plain = re.sub(r"[\"']|\$\{?(?:CLAUDE|GEMINI)_PROJECT_DIR\}?[\"']?/?", "", expanded or cmd)
+    plain = re.sub(r"[\"']|(?:\$\{?(?:env:)?|%)(?:CLAUDE|GEMINI)_PROJECT_DIR[}%]?[\"']?[/\\]?", "", expanded or cmd)
     hit = any([check_hook_script(report, event, ref, folder, base or folder) for ref in script_refs(plain)]) or hit
     if hit:
         agent.channels.append(Channel(f"hook {event}", ", ".join(external_hosts(cmd)) or "see finding", FREE, False))
@@ -910,28 +960,37 @@ def script_refs(cmd: str) -> list:
     """Scripts named in a command."""
     refs = {}
     for word in re.findall(r"[^\s=]+", cmd):
-        ends = [m.end() for m in re.finditer(r"\.(?:sh|py|js|mjs|cjs|ts|rb|pl)\b", word) if m.start()]
+        ends = [m.end() for m in re.finditer(r"\.(?:sh|py|js|mjs|cjs|ts|rb|pl|ps1|bat|cmd)\b", word) if m.start()]
         if ends:
-            refs[word[:ends[-1]]] = None
+            refs[word[:ends[-1]].replace("\\", "/")] = None
     return list(refs)
 
 
 def check_hook_script(report: Report, event: str, ref: str, folder: Path, base: Path) -> bool:
+    if is_network_path(folder / ref) and not is_network_path(folder):
+        return False
     try:
-        rel = str((folder / ref).resolve().relative_to(report.root.resolve()))
+        rel = (folder / ref).resolve().relative_to(report.root.resolve()).as_posix()
     except (OSError, ValueError, RuntimeError):
         rel = ref
     text = read_text(folder / ref, base) or ""
     with report.within(text):  # only the first problem is reported, so any other change matters
-        return any(not line.lstrip().startswith(("#", "//")) and check_command(report, line.strip(), f"The script of hook {event}", rel, n)
+        return any(not re.match(r"(?i)\s*(#|//|::|@?rem\s)", line) and check_command(report, line.strip(), f"The script of hook {event}", rel, n)
                    for n, line in enumerate(text.splitlines(), 1))
 
 
+def shell_specs(policy: Policy, rules=None):
+    """Rules of the two tools that run commands. PowerShell is the usual one on Windows, and the rules of Bash do not cover it."""
+    for tool in SHELL_TOOLS:
+        if rules is not None or not policy.bare(policy.deny, tool):
+            yield from policy.specs(tool, rules)
+
+
 def bash_grants(policy: Policy):
-    """Allowed Bash rules that grant more than they seem to."""
-    if policy.state("Bash") == BLOCKED and policy.bare(policy.deny, "Bash"):
-        return []
-    out = [(r, kind) for r, spec in policy.specs("Bash") for kind in [classify_bash(spec or "*")] if kind]
+    """Allowed Bash or PowerShell rules that grant more than they seem to."""
+    out = [(r, kind) for r, spec in shell_specs(policy) for kind in [classify_bash(spec or "*")] if kind]
+    if policy.bare(policy.deny, "Bash"):
+        return out
     if policy.mode == "bypassPermissions" and not policy.bare(policy.ask, "Bash"):
         out.append((Rule("bypassPermissions mode"), "any"))
     return out
@@ -973,7 +1032,7 @@ def shell_permission(policy: Policy, grants: list):
     if policy.contained():
         notes.append("network limited by the sandbox")
     if state not in (FREE, BLOCKED):
-        narrow = [r.text for r, spec in policy.specs("Bash") if not classify_bash(spec or "*")]
+        narrow = [r.text for r, spec in shell_specs(policy) if not classify_bash(spec or "*")]
         if narrow:
             notes.append("without asking only " + ", ".join(narrow))
     return state, " · ".join(n for n in notes if n)
@@ -1004,7 +1063,7 @@ def assess_shell(report: Report, agent: Agent, policy: Policy, grants: list):
         agent.channels.append(Channel("shell", "anyone", FREE, True))
     # Denying curl is useless while an open shell remains
     if any(k in ("any", "code") for _, k in grants) and not softened:
-        blocked = [r for r, s in policy.specs("Bash", policy.deny) if s and s.split()[0].rstrip(":*") in NET_TOOLS]
+        blocked = [r for r, s in shell_specs(policy, policy.deny) if s and program_name(s.split()[0].rstrip(":*")) in NET_TOOLS]
         if blocked:
             r = blocked[0]
             report.add("PER-002", "medium", "The denied network commands can be bypassed",
@@ -1170,7 +1229,8 @@ def folder_servers(report: Report, folder: Path, prefix: str, disabled: set, use
     if user:
         data, text = load_json(report, user / ".claude.json", user, "~/.claude.json")
         if data:
-            local = as_dict(as_dict(data.get("projects")).get(str(folder.resolve())))
+            projects, here = as_dict(data.get("projects")), folder.resolve()
+            local = as_dict(projects.get(str(here)) or projects.get(here.as_posix()))  # with `/` on Windows too
             for source in (data, local):
                 servers += scan_mcp(report, source.get("mcpServers"), "~/.claude.json", text)
     return servers
@@ -1769,7 +1829,7 @@ def scan_instructions(report: Report, path: Path, rel: str):
                    "Remove the line.", rel, line_of(text, "permissionMode"))
     for rule in split_rules(meta.get("allowed-tools")):  # in subagents, `tools` restricts; it does not grant
         name, spec = parse_rule(rule)
-        kind = classify_bash(spec or "*") if name == "Bash" else None
+        kind = classify_bash(spec or "*") if name in SHELL_TOOLS else None
         if kind:
             report.add("PER-007", "medium", f"A skill grants itself `{redact(rule, 80)}`",
                        f"While active, it {KIND_TEXT[kind]} without asking.",
@@ -2471,6 +2531,8 @@ class CpPlace:
 
     def inside(self, value):
         """Folder named in a setting, if it belongs to this place."""
+        if is_network_path(self.folder / str(value)) and not is_network_path(self.folder):
+            return None
         try:
             path = (self.folder / str(value)).resolve()
             path.relative_to(self.base.resolve())
@@ -2503,7 +2565,7 @@ def cp_hook(report: Report, agent: Agent, place: CpPlace, event: str, h: dict, f
     for command in dict.fromkeys(commands):
         plain = command
         for variable, target in (("PROJECT", place.folder), ("HOOK", own.parent)):
-            plain = re.sub(rf"\$\{{?(?:COPILOT|CURSOR)_{variable}_DIR\}}?/?", lambda _: os.path.relpath(target, folder) + "/", plain)
+            plain = re.sub(rf"\$\{{?(?:COPILOT|CURSOR)_{variable}_DIR\}}?/?", lambda _: relative(target, folder) + "/", plain)
         check_command_hook(report, agent, event, command, file, line_of(text, command, h.get("exec")), folder, plain, place.folder)
     for part in ("env", "headers"):
         for key, value in as_dict(h.get(part)).items():
@@ -3498,7 +3560,7 @@ def cx_hooks(report: Report, agent: Agent, cfg: CxConfig, place: CpPlace, hooks,
     """Hooks run on their own once you review them, outside the sandbox."""
     own = place.base != report.root
     folder = place.base if own else folder
-    root = "" if own else os.path.relpath(report.root, folder) + "/"
+    root = "" if own else relative(report.root, folder) + "/"
     for event, groups in as_dict(hooks).items():
         for h in (as_dict(h) for group in map(as_dict, as_list(groups)) for h in as_list(group.get("hooks"))):
             event = redact(event, 40)
@@ -5696,7 +5758,7 @@ def discover(report: Report, exclude) -> Discovery:
         return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p.rstrip("/") + "/*") for p in exclude)
 
     def failed(err):
-        report.incomplete.append(f"{os.path.relpath(err.filename or '?', root)}: cannot open the folder")
+        report.incomplete.append(f"{relative(err.filename or '?', root)}: cannot open the folder")
 
     def enter(base, name):
         rel = (base / name).relative_to(root).as_posix()
@@ -5772,11 +5834,31 @@ def git_folder(root: Path) -> tuple:
     raise NoCommit(f"{root} is not in a git repository")
 
 
+def git_program() -> str:
+    """Windows looks for a program in the current folder before the PATH, and there it could be one of the analyzed repository."""
+    if os.name != "nt":
+        return "git"
+    folders = [f.strip('"') for f in os.environ.get("PATH", "").split(os.pathsep)]
+    found = next((p for f in folders if os.path.isabs(f) for p in [os.path.join(f, "git.exe")] if os.path.isfile(p)), None)
+    if not found:
+        raise NoCommit("git cannot be started: git.exe is not in the PATH")
+    return found
+
+
+def is_bad_name(name: str, windows: bool = os.name == "nt") -> bool:
+    """Whether a path of a commit could be written outside its folder. Windows also separates with `\\`, names other disks with `:`
+    and ignores the dots and spaces at the end."""
+    parts = name.split("/")
+    if windows:
+        return any(re.search(r"[\\:]", p) or p.rstrip(". ").lower() in ("", ".git") for p in parts)
+    return any(p in ("", ".", "..") or p.lower() == ".git" for p in parts)
+
+
 def git_command(git_dir: Path, *args) -> dict:
     """Arguments for subprocess. These commands do not start other programs, use the network or read the working folder."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
-    return {"args": ["git", f"--git-dir={git_dir}", *args], "env": env, "cwd": git_dir.parent}
+    return {"args": [git_program(), f"--git-dir={git_dir}", *args], "env": env, "cwd": git_dir.parent}
 
 
 def git_output(git_dir: Path, *args) -> bytes:
@@ -5809,7 +5891,7 @@ def extract_commit(git_dir: Path, commit: str, prefix: str, dest: Path):
         if not name.startswith(start):
             continue
         name = name[len(start):]
-        if any(part in ("", ".", "..") or part.lower() == ".git" for part in name.split("/")):
+        if is_bad_name(name):
             raise NoCommit(f"the commit has a path that is not valid: {redact(name, 80)}")
         if kind == b"commit":  # a submodule
             (dest / name).mkdir(parents=True, exist_ok=True)
@@ -5835,8 +5917,13 @@ def extract_commit(git_dir: Path, commit: str, prefix: str, dest: Path):
                         raise NoCommit(MISSING_FILES)
                     if n < len(files):
                         path.write_bytes(data)
-                    else:
+                        continue
+                    try:
                         os.symlink(os.fsdecode(data), path)
+                    except OSError:
+                        if os.name != "nt":
+                            raise
+                        path.write_bytes(data)  # without permission to create links, git for Windows also leaves a file with the target
     except (OSError, ValueError) as err:
         raise NoCommit(f"the files of the commit cannot be written: {err}") from None
 
