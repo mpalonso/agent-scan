@@ -760,16 +760,22 @@ f' "$HOME" '' '\\'""")
 
     def test_uninstall_puts_the_permissions_back(self):
         self.put(".claude/settings.json", "{}")
+        self.put(".claude/settings.json", "{}", self.home)
+        self.put(".claude/projects/a/memory.md", "", self.home)
         self.put(".ssh/id_work", SECRET, self.home)
-        paths = [self.dir / ".env", self.dir / ".claude", self.dir / ".claude/settings.json", self.home / ".ssh/id_work"]
+        self.put(".azure/token", SECRET, self.home)
+        paths = [self.dir / ".env", self.dir / ".claude", self.dir / ".claude/settings.json",
+                 *(self.home / n for n in (".ssh/id_work", ".azure", ".azure/token", ".claude", ".claude/settings.json", ".claude/projects", ".claude/projects/a/memory.md"))]
         look = lambda: [g.read_permissions(g.permissions_of(p)) for p in paths]  # noqa: E731
         before = look()
-        self.assertHidden("cat .env ~/.ssh/id_work")
+        for _ in range(2):
+            self.assertHidden("cat .env ~/.ssh/id_work; echo x > ~/.claude/projects/a/new.md")
+        self.assertTrue((self.home / ".claude/projects/a/new.md").exists())
         self.assertNotEqual(look(), before)
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")  # the other programs of the user still open it
         with redirect_stdout(io.StringIO()):
             self.assertEqual(g.main(["uninstall"]), 0)
-        self.assertEqual(look(), before)
+        self.assertEqual(dict(zip(map(str, paths), look())), dict(zip(map(str, paths), before)))
         self.assertFalse(g.DATA.exists())
 
 
