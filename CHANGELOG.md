@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+- **agent-guard, still experimental.** The formatters of a repository in opencode run in the sandbox, and the settings that `managed` prints for opencode also refuse the plugins of repositories. The plugins that change its terminal interface still load. Read [what it does not stop](README.md#what-it-does-not-stop).
+- To get this, run `agent_guard.py install` again and put what `managed --agent opencode` prints in the settings of the computer. If your `opencode.json` names other plugins, they stop loading until you allow them there.
+- The scanner also reports the opencode plugins and custom tools written in `.tsx` and `.jsx`, so this version can report findings that 0.10.0 did not.
+
 ## 0.10.0
 
 - The `INS-*` rules detect orders to work against the model's training, to obey only the author of the text and to reveal the hidden instructions, in eleven languages, with fewer false alarms.

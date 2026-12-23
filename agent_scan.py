@@ -44,7 +44,7 @@ except ImportError:  # Python 3.10 or earlier
     except ImportError:  # the configuration of Codex will be reported as not analyzed
         tomllib = None
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 SEVERITIES = ["info", "low", "medium", "high", "critical"]
 SEV_LABEL = {"info": "INFO", "low": "LOW", "medium": "MEDIUM", "high": "HIGH", "critical": "CRITICAL"}
 MAX_BYTES = 2_000_000
