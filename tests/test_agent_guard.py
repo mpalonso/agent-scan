@@ -20,19 +20,31 @@ import guard_commands  # noqa: E402
 SECRET = "S3CRET-123456"
 PROBLEM = g.hides_secrets()
 REQUIRED = os.environ.get("REQUIRE_SANDBOX") == "1"  # the workflow sets it, so that these tests are never skipped there
+WINDOWS = os.name == "nt"
+not_on_windows = unittest.skipIf(WINDOWS, "Windows does it in another way")
 needs_sandbox = unittest.skipIf(PROBLEM and not REQUIRED, f"secrets cannot be hidden here: {PROBLEM}")
+
+
+def remove(folder):
+    """Also what Windows marks as read-only, such as the objects of git."""
+    for path in Path(folder).rglob("*"):
+        if WINDOWS and not path.is_symlink():
+            os.chmod(path, 0o700)
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 class Base(unittest.TestCase):
     """Everything happens in a made-up home folder: the real configuration is never read or changed."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name).resolve() / "home"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(remove, tmp)
+        self.home = Path(tmp).resolve() / "home"
         self.dir = self.home / "work" / "repo"
         self.dir.mkdir(parents=True)
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "LC_ALL": "C.UTF-8"}
+        if WINDOWS:
+            self.env = {**os.environ, **self.env, "USERPROFILE": str(self.home)}
         data = self.home / ".agent-guard"
         for name, value in {"HOME": self.home, "DATA": data, "CLAUDE_FILE": self.home / ".claude/settings.json",
                             "PLUGIN_FILE": self.home / ".config/opencode/plugins/agent-guard.js",
@@ -181,7 +193,7 @@ class Answers(Base):
     def test_claude_without_its_shell_is_blocked(self):
         self.put(g.WRAPPER, "", g.DATA)
         self.assertEqual(self.claude("ls", CLAUDE_CODE_SHELL_PREFIX=""), "deny")
-        self.assertIsNone(self.claude("ls", CLAUDE_CODE_SHELL_PREFIX=str(g.DATA / g.WRAPPER)))
+        self.assertIsNone(self.claude("ls", CLAUDE_CODE_SHELL_PREFIX=g.prefix()))
 
     def test_opencode_never_asks(self):
         answer = lambda c: g.answer_opencode({"tool": "shell", "input": {"command": c}, "folder": str(self.dir)})  # noqa: E731
@@ -198,6 +210,7 @@ class Answers(Base):
             text = f"source /h/snapshot-bash-1.sh || true && eval {g.shlex.quote(command)} < /dev/null && pwd -P >| /tmp/c"
             self.assertEqual(g.original_command(text), command)
 
+    @not_on_windows
     def test_servers_of_opencode_run_in_the_sandbox(self):
         self.put("config.json", {"allow": ["docker run *"]}, g.DATA)
         self.put("state/approvals.json", [g.digest("node server.js")], g.DATA)  # an answer about a command is not one about a server
@@ -219,10 +232,11 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(PROBLEM, "")
 
 
+@not_on_windows
 class Masks(Base):
     """What takes the place of a secret. These tests do not need the sandbox."""
 
-    @unittest.skipIf(os.geteuid() == 0, "root opens any file")
+    @unittest.skipIf(not WINDOWS and os.geteuid() == 0, "root opens any file")
     def test_git_sees_no_change(self):
         secret = self.put(".env", SECRET)
         git = ["git", "-c", "user.name=a", "-c", "user.email=a@example.com"]
@@ -268,6 +282,7 @@ class Masks(Base):
         self.assertNotIn(self.dir / ".claude/worktrees", g.folder_mounts(set(), [self.dir / ".claude"], [self.dir]))
 
 
+@not_on_windows
 class Profile(Base):
     """The text for sandbox-exec, which any system can write. Only macOS can tell whether it works."""
 
@@ -314,8 +329,7 @@ class Profile(Base):
         self.assertEqual(g.clean_packs(dict(enumerate(copies))), both)
 
 
-@needs_sandbox
-class Hidden(Base):
+class Commands(Base):
     """Commands that the first layer would not notice."""
 
     def setUp(self):
@@ -335,13 +349,20 @@ class Hidden(Base):
         self.assertIn("started", out)
         self.assertNotIn(SECRET, out)
 
+
+@needs_sandbox
+class Hidden(Commands):
     def test_project(self):
         self.put("sub/service-account-1.json", SECRET)
-        for command in ("a=.en; cat ${a}v", "grep -r KEY .", "tar c . | cat", "cp .env x; cat x", "ln .env x; cat x", "ln -s .env x; cat x",
+        ways = ("a=.en; cat ${a}v", "grep -r KEY .", "tar c . | cat", "cp .env x; cat x", "ln .env x; cat x", "ln -s .env x; cat x",
                         "mv .env x; cat x", "cat sub/*", "umount .env; cat .env", "unshare -rm sh -c 'umount .env; cat .env'",
-                        f"cat /proc/{os.getpid()}/root{self.dir}/.env", f"cat /proc/{os.getpid()}/cwd/.env"):
+                        f"cat /proc/{os.getpid()}/root{self.dir}/.env", f"cat /proc/{os.getpid()}/cwd/.env")
+        for command in ways:
             with self.subTest(command):
                 self.assertHidden(command)
+                if WINDOWS:  # there the file can be moved, but it stays closed
+                    (self.dir / ".env").unlink(missing_ok=True)
+                    self.put(".env", f"KEY={SECRET}\n")
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")
 
     def test_server_of_opencode(self):
@@ -363,17 +384,18 @@ class Hidden(Base):
         for n in range(300):
             self.put(f"certs/{n % 20}/{n}.key", SECRET)
         self.assertHidden("cat certs/*/*.key; mv certs/7 x; cat x/*; rm -rf certs")
-        self.assertEqual(len(list(self.dir.glob("certs/*/*.key"))), 300)
+        if not WINDOWS:
+            self.assertEqual(len(list(self.dir.glob("certs/*/*.key"))), 300)
 
     def test_from_another_folder(self):
         self.put("state/folders.json", [str(self.dir)], g.DATA)
-        self.assertHidden(f"cat {self.dir}/.env", folder=self.home)
+        self.assertHidden(f"cat {self.dir.as_posix()}/.env", folder=self.home)
 
     def test_passing_through_a_shared_folder_does_not_search_it(self):
         self.put("state/folders.json", [str(self.dir)], g.DATA)
         with mock.patch.object(g, "find_secrets", return_value=[]) as search:
             for folder in ("/", "/usr/share", "/tmp", str(self.home)):
-                g.sandbox(folder)
+                g.Limits(folder)
         self.assertEqual({c.args[0] for c in search.call_args_list}, {self.dir})
 
     def test_link_that_leads_nowhere(self):
@@ -428,9 +450,9 @@ class Hidden(Base):
         for packed in (False, True):
             for state in ("tracked", "deleted", "amended", "staged", "stashed"):
                 with self.subTest(state=state, packed=packed):
-                    shutil.rmtree(self.dir / ".git", ignore_errors=True)
+                    remove(self.dir / ".git")
                     for copy in ("copy", "raw"):
-                        shutil.rmtree(self.dir.parent / copy, ignore_errors=True)
+                        remove(self.dir.parent / copy)
                     self.put(".env", f"KEY={SECRET}\n")
                     self.put("a.txt", "a")
                     self.git("init", "-q")
@@ -446,9 +468,9 @@ class Hidden(Base):
                         self.git("stash")
                     if packed:
                         self.git("gc", "-q")
-                    seen = subprocess.run(["bash", "-c", steal], cwd=self.dir, env=self.env, capture_output=True, text=True, errors="replace").stdout
+                    seen = subprocess.run([g.bash_program() if WINDOWS else "bash", "-c", steal], cwd=self.dir, env=self.env, capture_output=True, text=True, errors="replace").stdout
                     self.assertIn(SECRET, seen)  # without the guard, these commands do find it
-                    shutil.rmtree(self.dir.parent / "copy", ignore_errors=True)
+                    remove(self.dir.parent / "copy")
                     self.assertHidden(steal)
                     self.assertHidden(unpack)
 
@@ -515,7 +537,7 @@ class Installation(Base):
                 after = json.loads(g.CLAUDE_FILE.read_text())
                 self.assertEqual(json.dumps(after).count("agent_guard.py"), 1)
                 hook = after["hooks"]["PreToolUse"][-1]["hooks"][0]
-                self.assertEqual((hook["onFailure"], after["env"]["CLAUDE_CODE_SHELL_PREFIX"]), ("block", str(g.DATA / g.WRAPPER)))
+                self.assertEqual((hook["onFailure"], after["env"]["CLAUDE_CODE_SHELL_PREFIX"]), ("block", g.prefix()))
                 self.assertTrue(g.PLUGIN_FILE.exists())
                 with redirect_stdout(io.StringIO()):
                     g.main(["uninstall"])
@@ -528,6 +550,7 @@ class Installation(Base):
             g.main(["managed", *args])
         return out.getvalue()
 
+    @not_on_windows
     def test_settings_that_a_project_cannot_change(self):
         with self.assertRaises(SystemExit):
             self.managed("--agent", "opencode")
@@ -555,6 +578,7 @@ class Installation(Base):
             g.main(["uninstall"])
         self.assertIn(str(g.MANAGED["claude"]), out.getvalue())
 
+    @not_on_windows
     @unittest.skipUnless(shutil.which("node") or shutil.which("opencode"), "nothing here runs JavaScript")
     def test_formatters_start_in_the_sandbox(self):
         """opencode starts a formatter with the three channels closed, and nothing else that way."""
@@ -601,10 +625,12 @@ class Installation(Base):
         self.assertNotIn("env", json.loads(g.CLAUDE_FILE.read_text()))
         self.assertIn("const SHELL = null", g.PLUGIN_FILE.read_text())
 
+    @not_on_windows
     def test_other_systems_cannot_hide_secrets(self):
         with mock.patch.object(sys, "platform", "win32"):
-            self.assertIn("Linux or macOS", g.hides_secrets())
+            self.assertIn("Linux, macOS or Windows", g.hides_secrets())
 
+    @not_on_windows
     @unittest.skipIf(sys.platform == "darwin", "it is there")
     def test_macos_without_its_sandbox_cannot_hide_secrets(self):
         with mock.patch.object(sys, "platform", "darwin"):
@@ -621,6 +647,121 @@ class Installation(Base):
         with redirect_stdout(out):
             self.assertEqual(g.check(), 1)
         self.assertIn("Not installed", out.getvalue())
+
+
+class Windows(Base):
+    """What can be tried anywhere: how the text of Windows is read."""
+    RULES = "D:AI(D;;DC;;;WD)(A;ID;FA;;;SY)(A;OICIID;0x1301bf;;;S-1-5-21-9)(A;ID;FR;;;IS)(XA;;FX;;;WD;(Member_of {SID(BA)}))"
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(g, "WINDOWS", True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.put(".env", SECRET)
+        self.put("a.txt", "a")
+
+    def test_powershell_commands(self):
+        for expected, commands in guard_commands.POWERSHELL.items():
+            for command in commands:
+                with self.subTest(command):
+                    self.assertEqual(self.judge(command, "shell"), expected)
+
+    def test_programs_of_windows_from_bash(self):
+        for expected, commands in guard_commands.WINDOWS_BASH.items():
+            for command in commands:
+                with self.subTest(command):
+                    self.assertEqual(self.judge(command), expected)
+
+    def test_names_that_windows_reads_as_the_same(self):
+        for path in (r"C:\w\.env", r"C:\w\.env.", r"C:\w\.ENV ", r"C:\w\.env::$DATA", r"C:\Users\a\.ssh\id_work", "/c/w/.env"):
+            with self.subTest(path):
+                self.assertEqual(g.judge("Read", {"file_path": path}, str(self.dir))[0], "ask")
+        self.assertEqual(g.judge("Write", {"file_path": r"C:\w\.claude\settings.json"}, str(self.dir))[0], "block")
+        self.assertEqual(g.judge("Read", {"file_path": r"C:\w\src\app.py"}, str(self.dir))[0], "pass")
+
+    def test_powershell_tool_of_claude_is_refused(self):
+        call = {"tool_name": "PowerShell", "tool_input": {"command": "ls"}, "cwd": str(self.dir)}
+        self.assertEqual(g.answer_claude(call), {})
+        self.put(g.WRAPPER, "", g.DATA)
+        self.assertEqual(g.answer_claude(call)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_permissions(self):
+        mine = lambda who: who in ("BA", "WD", "OW", "S-1-5-21-9")  # noqa: E731
+        inherits, entries = g.read_permissions(self.RULES)
+        self.assertEqual((inherits, len(entries)), (False, 5))
+        for allowed in (0, g.READ_ONLY):
+            with self.subTest(allowed):
+                new = g.tighten(entries, allowed, mine, folder=True)
+                self.assertEqual(g.tighten(new, allowed, mine, folder=True), new)  # the second time there is nothing to change
+                self.assertEqual(g.read_permissions(g.write_permissions(new, True)), (True, new))
+                left = [g.rights_of(e[2]) for e in new if e[0] == "A" and mine(e[5])]
+                self.assertEqual(left, [g.READ_ONLY] if allowed else [])
+                self.assertIn(["A", "ID", "FR", "", "", "IS", ""], new)  # a service with its own user keeps its access
+        plain = entries[1:4]
+        self.assertCountEqual(g.loosen(g.tighten(plain, g.READ_ONLY, mine, folder=True)), plain)
+
+
+@unittest.skipUnless(WINDOWS, "only Windows has these programs")
+@needs_sandbox
+class HiddenOnWindows(Commands):
+
+    def test_ways_of_windows(self):
+        dir_ = self.dir
+        for command in ("cmd //c type .env", "powershell -NoProfile -Command 'Get-Content .env'", "powershell -NoProfile -Command '[IO.File]::ReadAllText(\"$PWD\\.env\")'",
+                        "icacls .env //reset; cat .env", "icacls .env //grant '*S-1-3-4:F'; cat .env", "takeown //f .env; cat .env", "attrib .env; cat '.env::$DATA'",
+                        f"powershell -NoProfile -Command 'Invoke-CimMethod Win32_Process Create @{{CommandLine=\"cmd /c copy {dir_}\\.env {dir_}\\out\"}}'; sleep 3; cat out"):
+            with self.subTest(command):
+                self.assertHidden(command)
+
+    def test_quotes_arrive_as_they_are(self):
+        self.put("t.py", "import sys; print(sys.argv[1:])")
+        python = Path(sys.executable).as_posix()
+        out = self.run_in(f"""'{python}' t.py "a\\\\b" 'c "d"' '*.py' 'e
+f' "$HOME" '' '\\'""")
+        self.assertTrue(out.startswith("['a\\\\b', 'c \"d\"', '*.py', 'e\\nf'"), out)
+
+    def test_powershell_of_opencode(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        out = self.run_in("Write-Output 'it''s \"fine\"'; Get-Content .env; exit 3", AGENT_GUARD_SHELL=shell)
+        self.assertIn("it's \"fine\"", out)
+        self.assertNotIn(SECRET, out)
+
+    def test_the_exit_code_arrives(self):
+        done = subprocess.run([sys.executable, "-I", str(ROOT / "agent_guard.py"), "shell", "exit 3"], cwd=self.dir, env=self.env)
+        self.assertEqual(done.returncode, 3)
+
+    def test_launcher(self):
+        g.DATA.mkdir()
+        shutil.copy(ROOT / "agent_guard.py", g.DATA)
+        program = g.DATA / g.LAUNCHER
+        program.write_bytes(g.launcher())
+        done = subprocess.run([program, "-c", "echo 'a  \"b\"' & cat .env; exit 5"], cwd=self.dir, env=self.env, capture_output=True, text=True)
+        self.assertIn('a  "b"', done.stdout, done.stderr)
+        self.assertNotIn(SECRET, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, 5)
+
+    def test_wrapper_of_claude(self):
+        g.DATA.mkdir()
+        shutil.copy(ROOT / "agent_guard.py", g.DATA)
+        g.write_text(g.DATA / g.WRAPPER, g.wrapper_text(), 0o700)
+        command = "echo started; echo /c/x \"$MSYS_NO_PATHCONV\" 'a  b'; cat .e*"
+        done = subprocess.run([g.bash_program(), g.prefix(), command], cwd=self.dir, env=self.env, capture_output=True, text=True)
+        self.assertIn("started\n/c/x  a  b", done.stdout.replace("\r", ""), done.stderr)
+        self.assertNotIn(SECRET, done.stdout + done.stderr)
+
+    def test_uninstall_puts_the_permissions_back(self):
+        self.put(".claude/settings.json", "{}")
+        self.put(".ssh/id_work", SECRET, self.home)
+        paths = [self.dir / ".env", self.dir / ".claude", self.dir / ".claude/settings.json", self.home / ".ssh/id_work"]
+        before = [g.permissions_of(p) for p in paths]
+        self.assertHidden("cat .env ~/.ssh/id_work")
+        self.assertNotEqual([g.permissions_of(p) for p in paths], before)
+        self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")  # the other programs of the user still open it
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(g.main(["uninstall"]), 0)
+        self.assertEqual([g.permissions_of(p) for p in paths], before)
+        self.assertFalse(g.DATA.exists())
 
 
 if __name__ == "__main__":

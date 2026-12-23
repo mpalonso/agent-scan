@@ -311,7 +311,7 @@ A finding can also be a false alarm, because a project can have good reasons to 
 
 `agent_guard.py` is a separate program that stops Claude Code and opencode while they work, before they read or leak a secret. It is optional, and the scanner does not need it. It never approves an action: it only adds limits to the permissions you already have.
 
-**It is experimental.** It is new, it has had little daily use, and it has not been tried on Windows. On macOS it has only been tried on the machines of GitHub Actions. It can stop harmless commands, and there are [ways around it](#what-it-does-not-stop). Use it as one more barrier, not as the only one.
+**It is experimental.** It is new, and it has had little daily use. On macOS and Windows it has only been tried on the machines of GitHub Actions, and on Windows it protects less. It can stop harmless commands, and there are [ways around it](#what-it-does-not-stop). Use it as one more barrier, not as the only one.
 
 ```bash
 python3 agent_guard.py install     # shows the files it will write and asks before writing them
@@ -319,7 +319,7 @@ python3 agent_guard.py check       # tries the installed guard on a made-up secr
 python3 agent_guard.py uninstall   # removes only what it added
 ```
 
-It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or later. Hiding the secrets also needs macOS, or Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`sudo apt install bubblewrap`). It installs in your home folder, for every project. Restart the agents afterwards.
+It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or later. Hiding the secrets also needs macOS, Windows with Git Bash, or Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`sudo apt install bubblewrap`). It installs in your home folder, for every project. Restart the agents afterwards.
 
 ### What it stops
 
@@ -328,11 +328,11 @@ It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or la
 | A command that reads a file with secrets and has a way out to the network | Blocks | Blocks |
 | Changing the configuration that could turn off the guard | Blocks | Blocks |
 | Reading or changing a file with secrets | Asks | Blocks, because `--auto` would approve the question |
-| Any other command | Runs, but it cannot open the files with secrets (Linux and macOS) | The same |
+| Any other command | Runs, but it cannot open the files with secrets | The same |
 
 The guard reads a command as a shell does, so it does not stop one that only mentions a secret: `ls -la .env`, `git commit -m "Ignore .env"`, `grep -v .env`, `tar --exclude=.env`, or the text of a note. Creating a `.env` that does not exist and reading a `.pem` that only has certificates are normal work too. `tests/guard_commands.py` lists the everyday commands that must pass and the ones that must not.
 
-On Linux and macOS, each command, each local MCP server and each formatter of opencode runs in a sandbox where these files cannot be opened, however the command is written:
+On Linux and macOS, each command, each local MCP server and each formatter of opencode runs in a sandbox where these files cannot be opened, however the command is written. [Windows](#on-windows) hides the first three groups, with less protection:
 
 - The files with secrets of the project, with the same names that the scanner uses: `.env`, `*.pem`, `credentials.json` and others.
 - The copies of those files in the git history, the index, the stash and the reflog. The repository itself does not change.
@@ -349,7 +349,7 @@ If the guard fails or takes too long, the action is blocked.
 | Linux with bubblewrap | Yes | Yes |
 | Linux without bubblewrap | Yes | **No** |
 | macOS | Yes | Yes, see [its limits](#on-macos) |
-| Windows | Not tested | **No** |
+| Windows | Yes | Only from ordinary commands, see [its limits](#on-windows) |
 
 Where the secrets are not hidden, the guard only reads the text of each action. That stops mistakes, not an agent that insists: a variable, a script or base64 are enough to get around it. In our first tests, 6 of 13 ways to send `.env` got through. That is why `install` refuses to continue there unless you add `--text-only`, and `check` reports it as `LIMITED`. What this document says about the sandbox does not apply there.
 
@@ -364,6 +364,27 @@ The sandbox is `sandbox-exec`, which comes with macOS. Apple marks it as depreca
 - It was tried on macOS 15 and 26 with Apple silicon, on machines of GitHub Actions, which have System Integrity Protection turned off. It has not been tried on an everyday Mac, on Intel, or with Docker Desktop.
 
 List in [`allow`](#commands-that-need-a-secret) the commands that you need outside the sandbox.
+
+### On Windows
+
+Windows has no sandbox that works for this without an administrator. The guard starts each command without a group that all your programs have, and changes the permissions of the files with secrets so that they only open for who has that group. Your editor and the agent itself open them as before.
+
+**This stops ordinary commands, not an agent that looks for a way around.** A command can still ask a program that is outside to open the file. These ways got through when we tried them:
+
+- Explorer, which can start any program.
+- The downloads service of Windows (BITS).
+- The network address of your own computer, such as `\\localhost\C$`.
+- The Windows credential manager, which hands over the passwords it keeps.
+
+The guard asks (Claude Code) or blocks (opencode) when it sees one of them in the text of a command, but they can be written in other ways. Docker was not tried: a container can probably read the files of the project.
+
+- **It changes the permissions of your real files**: those with secrets, `.claude`, `.opencode` and the configuration of the agents. `uninstall` puts back the ones they had. A file that you renamed after that keeps the new ones.
+- It does not hide a secret if the disk has no permissions, such as a USB drive with exFAT, or if you cannot change those of the file. There the command does not run.
+- In Claude Code, commands run only in Git Bash. The guard turns off its PowerShell tool, because nothing can be put before those commands. opencode keeps PowerShell.
+- A command can delete or move a file with secrets, although it cannot open it.
+- `git gc` fails if the history has secrets.
+- Each command takes between 0.1 and 0.3 seconds more.
+- It was tried on Windows Server 2022 and 2025. It has not been tried on Windows 10 or 11.
 
 ### Commands that need a secret
 
@@ -388,7 +409,7 @@ MCP servers that run on your computer are commands too, in both agents, and so a
 
 Claude Code lets a project turn off your hooks, and opencode lets it remove or forbid your plugins. The guard gives no warning when that happens. The scanner reports it (`PER-009`, of medium severity, so `--fail-on high` does not stop at it).
 
-To prevent it, put the guard in the settings of the computer, which a project cannot change. `install` and `check` show the exact command for each agent, which needs `sudo` and does this:
+To prevent it, put the guard in the settings of the computer, which a project cannot change. `install` and `check` show the exact command for each agent, which needs an administrator. On Linux it does this:
 
 ```bash
 python3 agent_guard.py managed --agent claude     # goes in /etc/claude-code/managed-settings.json
