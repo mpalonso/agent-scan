@@ -62,8 +62,8 @@ SOCKETS = ["/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock"
 
 def is_secret(path: str) -> bool:
     """Whether the path, by its name or its place in the home folder, holds secrets."""
-    path = path.rstrip("/")
-    name = os.path.basename(path).lower()
+    path = path.rstrip("/").lower()  # macOS opens the same file however its name is written
+    name = os.path.basename(path)
     if any(fnmatch.fnmatch(name, p) for p in NOT_SENSITIVE):
         return False
     if any(fnmatch.fnmatch(name, p) for p in SENSITIVE):
@@ -156,7 +156,10 @@ OUTPUT = re.compile(r"(-o|-O|--output|--output-document|-out|-keyout)$")
 WEB_ADDRESS = re.compile(r"(?i)\b(https?|ssh|git|ftp)://[^\s\"']*")
 
 OWN_FILE = re.compile(r"(^|/)(\.claude/settings(\.local)?\.json|(\.opencode/|\.config/opencode/)?opencode\.jsonc?|\.config/opencode/config\.json"
-                      r"|\.(config/)?opencode/plugins?/agent-guard[^/]*|\.agent-guard(/.*)?)$")
+                      r"|\.(config/)?opencode/plugins?/agent-guard[^/]*|\.agent-guard(/.*)?)$", re.I)
+# Programs that print a password they keep somewhere else, such as the keychain of macOS
+PRINTS_SECRET = re.compile(r"(security (-\S+ )*(find-(generic|internet)-password (.* )?-[a-z]*[wg][a-z]*|dump-keychain (.* )?-[a-z]*d[a-z]*)"
+                           r"|gh auth (token|status (.* )?(-t|--show-token))|git (-c \S+ |-\S+ )*credential(-\S+)? (fill|get))( |$)", re.I)
 OWN_SETTING = re.compile(r"disableAllHooks|\bplugin\.use\b|CLAUDE_CODE_SHELL_PREFIX[\"'\\]*\s*[=:]|[\"']-(\*[\"']|agent-guard)")
 NO_FILE = re.compile(r"\d?>\s*(/dev/null|&\d)")
 WRITERS = re.compile(r">|\b(tee|sed|perl|cp|mv|rm|ln|dd|install|truncate|python[\d.]*|node|bun|ruby|touch|unlink)\b")
@@ -492,6 +495,7 @@ class Action:
             self.by_pieces([*self.without_exclusions(args), *step.texts])
         self.reads |= any(mentions_secret(w, self.folder) for w in read)
         self.reads |= "/proc/" in self.command and any(re.search(r"/(root|cwd)/", w) for w in read)  # the files as another program sees them
+        self.reads |= bool(PRINTS_SECRET.match(" ".join([name, *args])))
         self.uses |= any(changes_secret(w, self.folder) for w in changed)
         self.harms |= any(OWN_SETTING.search(w) for w in read) or any(self.is_own(w) for w in changed)
         if name in ("echo", "printf", "cat") and (step.outputs or step.feeds):  # it could become a configuration later
@@ -512,7 +516,8 @@ class Action:
     def is_sender(name: str, args: list) -> bool:
         if name == "openssl":
             return "s_client" in args
-        return name in NETWORK and not (name in ("gh", "glab") and args[:1] == ["secret"])  # it keeps them as secrets
+        return name in NETWORK and not (name in ("gh", "glab") and (args[:1] == ["secret"]  # it keeps them as secrets
+                                                                    or args[:2] in (["auth", "token"], ["auth", "status"])))
 
     @staticmethod
     def without_exclusions(args: list) -> list:
