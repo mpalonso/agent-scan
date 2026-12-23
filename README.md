@@ -371,7 +371,7 @@ Windows has no sandbox that works for this without an administrator. The guard s
 
 **This stops ordinary commands, not an agent that looks for a way around.** A command can still ask a program that is outside to open the file. These ways got through when we tried them:
 
-- Explorer, which can start any program.
+- Explorer and the scheduled tasks of Windows, which can start any program.
 - The downloads service of Windows (BITS).
 - The network address of your own computer, such as `\\localhost\C$`.
 - The Windows credential manager, which hands over the passwords it keeps.
@@ -383,8 +383,8 @@ The guard asks (Claude Code) or blocks (opencode) when it sees one of them in th
 - In Claude Code, commands run only in Git Bash. The guard turns off its PowerShell tool, because nothing can be put before those commands. opencode keeps PowerShell.
 - A command can delete or move a file with secrets, although it cannot open it.
 - `git gc` fails if the history has secrets.
-- Each command takes between 0.1 and 0.3 seconds more, and more than 1 second with 2000 files with secrets.
-- It was tried on Windows Server 2022 and 2025. It has not been tried on Windows 10 or 11.
+- Each command takes between 0.1 and 0.3 seconds more, and more than 1 second with 2000 files with secrets. The first one can take several seconds more, while the permissions change.
+- It was tried on Windows 10 and 11, and on Windows Server 2022 and 2025, always in machines made for the trial and with a local account.
 
 ### Commands that need a secret
 

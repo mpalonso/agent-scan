@@ -16,12 +16,14 @@ import agent_guard as g  # noqa: E402
 import agent_scan  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 import guard_commands  # noqa: E402
+from test_agent_scan import can_link  # noqa: E402
 
 SECRET = "S3CRET-123456"
 PROBLEM = g.hides_secrets()
 REQUIRED = os.environ.get("REQUIRE_SANDBOX") == "1"  # the workflow sets it, so that these tests are never skipped there
 WINDOWS = os.name == "nt"
 not_on_windows = unittest.skipIf(WINDOWS, "Windows does it in another way")
+needs_links = unittest.skipUnless(can_link(), "this user cannot create links")
 needs_sandbox = unittest.skipIf(PROBLEM and not REQUIRED, f"secrets cannot be hidden here: {PROBLEM}")
 
 
@@ -98,9 +100,11 @@ class Text(Base):
 
     def test_other_tools(self):
         self.put(".env", SECRET)
-        os.symlink(".env", self.dir / "notes.txt")
+        linked = can_link()
+        if linked:
+            os.symlink(".env", self.dir / "notes.txt")
         cases = [("Read", {"file_path": str(self.dir / ".env")}, "ask"), ("read", {"path": "src/app.py"}, "pass"),
-                 ("Read", {"file_path": "notes.txt"}, "ask"), ("Edit", {"file_path": ".env"}, "ask"),
+                 ("Read", {"file_path": "notes.txt"}, "ask" if linked else "pass"), ("Edit", {"file_path": ".env"}, "ask"),
                  ("Write", {"file_path": ".claude/settings.local.json"}, "block"), ("Read", {"file_path": ".claude/settings.json"}, "pass"),
                  ("grep", {"pattern": "x", "include": ".e*"}, "ask"), ("Grep", {"pattern": ".env", "path": "src"}, "pass"),
                  ("mcp__files__read", {"options": {"paths": ["a.txt", ".env"]}}, "ask"), ("mcp__files__read", {"path": "a.txt"}, "pass"),
@@ -366,7 +370,7 @@ class Hidden(Commands):
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")
 
     def test_server_of_opencode(self):
-        done = subprocess.run([sys.executable, "-I", str(ROOT / "agent_guard.py"), "shell", "--server", "sh", "-c", "echo started; cat .e*"],
+        done = subprocess.run([sys.executable, "-I", str(ROOT / "agent_guard.py"), "shell", "--server", g.bash_program() if WINDOWS else "sh", "-c", "echo started; cat .e*"],
                               cwd=self.dir, env=self.env, capture_output=True, text=True)
         self.assertIn("started", done.stdout)
         self.assertNotIn(SECRET, done.stdout)
@@ -406,6 +410,7 @@ class Hidden(Commands):
         self.put("state/folders.json", [root], g.DATA)
         self.assertHidden("cat .env")
 
+    @needs_links
     def test_link_that_leads_nowhere(self):
         os.symlink("/nowhere/x.pem", self.dir / "old.pem")
         self.assertHidden("cat .env old.pem")
@@ -707,7 +712,9 @@ class Windows(Base):
                 self.assertEqual(left, [g.READ_ONLY] if allowed else [])
                 self.assertIn(["A", "ID", "FR", "", "", "IS", ""], new)  # a service with its own user keeps its access
         plain = entries[1:4]
-        self.assertCountEqual(g.loosen(g.tighten(plain, g.READ_ONLY, mine, folder=True)), plain)
+        for plain in (plain, [["A", "OICI", "FA", "", "", who, ""] for who in ("SY", "BA", "OW")]):  # Python creates temporary folders like the second one
+            with self.subTest(plain):
+                self.assertCountEqual(g.loosen(g.tighten(plain, g.READ_ONLY, mine, folder=True)), plain)
 
 
 @unittest.skipUnless(WINDOWS, "only Windows has these programs")

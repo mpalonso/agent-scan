@@ -64,7 +64,8 @@ SKIPPED_FOLDERS = {".git", "node_modules", ".venv", "venv", "site-packages", "__
 SYSTEM_FOLDERS = ("/usr", "/etc", "/var", "/opt", "/proc", "/sys", "/dev", "/run", "/nix", "/lib", "/bin",
                   "/private/etc", "/System", "/Library", "/Applications")
 if WINDOWS:
-    SYSTEM_FOLDERS = tuple(os.environ[n] for n in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData") if os.environ.get(n))
+    # Windows can write C:\WINDOWS in the variable and C:\Windows in the name of the folder
+    SYSTEM_FOLDERS = tuple(os.path.realpath(os.environ[n]) for n in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData") if os.environ.get(n))
 # Services that would run a command, or hand over a credential, outside the sandbox
 SOCKETS = ["/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "{run}/docker.sock", "{run}/podman",
            "{run}/bus", "{run}/systemd", "{run}/keyring", "/tmp/tmux-{uid}", "{home}/.docker/*/docker.sock", "{home}/.orbstack/run/docker.sock",
@@ -1249,7 +1250,8 @@ def tighten(entries: list, allowed: int, mine, folder: bool = False) -> list:
 
 def loosen(entries: list) -> list:
     """What `tighten` changed in the folder where this one is, taken back."""
-    ours = [e for e in entries if is_ours(e) and e[5] not in ("OW", "S-1-3-4")]
+    before = {(e[1], e[5]) for e in entries if e[0] == "A"}  # `tighten` adds one for the owner, which is only taken back if there was another
+    ours = [e for e in entries if is_ours(e) and (e[5] not in ("OW", "S-1-3-4") or (e[1], e[5]) in before)]
     freed = {(e[1], e[5]) for e in ours}
     kept = [e for e in entries if not is_ours(e) and not (e[0] == "A" and (e[1], e[5]) in freed)]
     return [*kept, *(["A", e[1], e[2], "", "", e[5], ""] for e in ours)]

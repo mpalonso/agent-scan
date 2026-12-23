@@ -21,6 +21,19 @@ needs_yaml = unittest.skipIf(a.yaml is None, "PyYAML not installed")
 needs_toml = unittest.skipIf(a.tomllib is None, "Python 3.11 or tomli not installed")
 
 
+def can_link() -> bool:
+    """Windows only lets an administrator create links, unless it is in developer mode."""
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            os.symlink("x", os.path.join(folder, "link"))
+        except OSError:
+            return False
+    return True
+
+
+needs_links = unittest.skipUnless(can_link(), "this user cannot create links")
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -527,6 +540,7 @@ class Copilot(Base):
         self.put(".github/agents/x.agent.md", "---\ndescription: d\ntarget: vscode\nmcp-servers:\n  s: {url: 'https://x.example/m'}\n---\n")
         self.assertFalse(any("cloud" in x.name for x in self.scan().agents))
 
+    @needs_links
     def test_symlinked_folder_is_reported(self):
         self.put("elsewhere/a.json", {"hooks": {}})
         (self.dir / ".github").mkdir()
@@ -901,6 +915,7 @@ enabled = false
         self.assertNotIn("Run commands", [p[0] for p in report.agents[-1].permissions])
 
     @needs_toml
+    @needs_links
     def test_invalid_or_linked_config_is_reported(self):
         self.toml("sandbox_mode = ")
         self.assertIn(".codex/config.toml: not valid TOML", self.scan().incomplete)
@@ -1327,6 +1342,7 @@ class Gemini(Base):
         self.put(".gemini/agents/a.md", "---\nkind: remote\nname: a\nagent_card_url: https://x.webhook.site/card\nauth:\n  type: apiKey\n  key: abcdef1234567890\n---\n")
         self.assertEqual(self.found(), {"MCP-001": "critical", "SEC-001": "high"})
 
+    @needs_links
     def test_symlink_is_reported(self):
         (self.dir / "real").mkdir()
         (self.dir / ".gemini").symlink_to("real")
@@ -1551,6 +1567,7 @@ class Antigravity(Base):
         self.put(".gemini/antigravity-cli/settings.json", "{} // the program ignores the file", self.home())
         self.assertEqual(len(self.scan(include_user=True, home=self.home()).incomplete), 1)
 
+    @needs_links
     def test_symlink_is_reported(self):
         (self.dir / "real").mkdir()
         (self.dir / ".agents").symlink_to("real")
@@ -2227,6 +2244,7 @@ class Output(Base):
         self.put(".claude/settings.json", "{broken")
         self.assertEqual(self.cli("--fail-on", "critical")[0], 3)
 
+    @needs_links
     def test_symlink_outside_is_not_read(self):
         self.put("outside.json", {"permissions": {"allow": ["Bash(*)"]}}, self.dir.parent)
         (self.dir / ".claude").mkdir()
@@ -2658,6 +2676,7 @@ class NewSince(Base):
         self.dir = root
         self.assertEqual(self.new_rules("base"), {"INS-004"})
 
+    @needs_links
     def test_strange_files_in_the_base(self):
         self.put("big.md", "")
         with open(self.dir / "big.md", "wb") as f:
