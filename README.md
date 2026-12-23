@@ -26,7 +26,7 @@ When the scanner finds the configuration of an agent whose permissions it does n
 
 ## Local use
 
-Requires Python 3.9 or later. Analyzing workflows also requires PyYAML (`python3 -m pip install pyyaml`). The configuration of Codex is TOML: Python 3.11 or later reads it, and older versions need tomli (`python3 -m pip install tomli`). If one of them is missing, the report says which files were not analyzed.
+Requires Python 3.9 or later, on Linux, macOS or Windows. Analyzing workflows also requires PyYAML (`python3 -m pip install pyyaml`). The configuration of Codex is TOML: Python 3.11 or later reads it, and older versions need tomli (`python3 -m pip install tomli`). If one of them is missing, the report says which files were not analyzed.
 
 ```bash
 python3 agent_scan.py /path/to/repo                  # report on screen
