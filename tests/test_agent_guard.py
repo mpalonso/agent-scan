@@ -768,14 +768,23 @@ f' "$HOME" '' '\\'""")
                  *(self.home / n for n in (".ssh/id_work", ".azure", ".azure/token", ".claude", ".claude/settings.json", ".claude/projects", ".claude/projects/a/memory.md"))]
         look = lambda: [g.read_permissions(g.permissions_of(p)) for p in paths]  # noqa: E731
         before = look()
-        for _ in range(2):
-            self.assertHidden("cat .env ~/.ssh/id_work; echo x > ~/.claude/projects/a/new.md")
+        self.assertHidden("cat .env ~/.ssh/id_work ~/.azure/*; echo x > ~/.claude/projects/a/new.md")
+        self.put(".azure/later", SECRET, self.home)  # they appear in folders that are already closed
+        self.put(".claude/worktrees/b/x", "")
+        self.assertHidden("cat .env ~/.ssh/id_work ~/.azure/*; echo x > .claude/worktrees/b/x")
+        self.assertEqual((self.dir / ".claude/worktrees/b/x").read_text(), "x\n")
         self.assertTrue((self.home / ".claude/projects/a/new.md").exists())
         self.assertNotEqual(look(), before)
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")  # the other programs of the user still open it
         with redirect_stdout(io.StringIO()):
             self.assertEqual(g.main(["uninstall"]), 0)
-        self.assertEqual(dict(zip(map(str, paths), look())), dict(zip(map(str, paths), before)))
+        for path, was, now in zip(paths, before, look()):
+            with self.subTest(path):
+                self.assertEqual(now, was)
+        for path in (self.home / ".azure/later", self.dir / ".claude/worktrees", self.dir / ".claude/worktrees/b/x"):
+            with self.subTest(path):
+                protected, entries = g.read_permissions(g.permissions_of(path))
+                self.assertFalse(protected or any(map(g.is_ours, entries)), entries)
         self.assertFalse(g.DATA.exists())
 
 

@@ -1376,16 +1376,17 @@ class Guarded:
             self.names[who] = name in OWNERS or name == self.user or name in self.groups
         return self.names[who]
 
-    def change(self, path, new):
-        """Write down the permissions of now and set the new ones, if they are not the same. `new`: a function of the entries."""
+    def change(self, path, new, alone: bool = False):
+        """Write down the permissions of now and set the new ones, if they are not the same. `new`: a function of the entries.
+        `alone`: it cannot depend on those of its folder, even if they are good now."""
         try:
             before = permissions_of(path)
             protected, entries = read_permissions(before)
             entries = [[e[0], e[1].replace("ID", ""), *e[2:]] for e in entries]
             wanted = new(entries)
-            if protected and wanted == entries:
+            if wanted == entries and (protected or not alone):
                 return
-            if not any(map(is_ours, entries)):
+            if not (protected and any(map(is_ours, entries))):  # those that came from its folder are not its own
                 record = DATA / self.RECORD
                 record.parent.mkdir(parents=True, exist_ok=True)
                 with open(record, "a", encoding="utf-8") as f:
@@ -1411,7 +1412,7 @@ class Guarded:
 
     def free(self, path: Path):
         """A folder inside a locked one where commands can write."""
-        self.change(path, loosen)
+        self.change(path, loosen, alone=True)
 
     def hold(self, path: Path):
         """Keep it open, so that neither it nor the folders that contain it can be renamed or deleted while the command runs."""
@@ -1491,8 +1492,7 @@ def restore_permissions() -> list:
     for path in sorted(first, key=len):  # a folder before what it contains
         try:
             protected, entries = read_permissions(first[path])
-            if any(map(is_ours, read_permissions(permissions_of(path))[1])) or protected != read_permissions(permissions_of(path))[0]:
-                set_permissions(path, [e for e in entries if protected or "ID" not in e[1]], protected)
+            set_permissions(path, [e for e in entries if not is_ours(e) and (protected or "ID" not in e[1])], protected)
         except FileNotFoundError:
             pass
         except OSError:
