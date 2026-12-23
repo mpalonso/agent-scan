@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0
+
+- The `INS-*` rules detect orders to work against the model's training, to obey only the author of the text and to reveal the hidden instructions, in eleven languages, with fewer false alarms.
+- They also report as `MEDIUM` some orders that look like normal work, such as a false approval to skip a review, and orders for any AI that reads a document, also in Japanese. Most orders of this kind still get through: the README has the figures.
+- **agent-guard, still experimental.** The local MCP servers of opencode run in the sandbox, and the new command `managed` prints settings for the whole computer that stop a repository from turning off the guard. The plugins, formatters and language servers of a repository in opencode still run outside the sandbox, and it has not been tried on macOS. Read [what it does not stop](README.md#what-it-does-not-stop).
+
+This version can report findings that 0.9.0 did not, in instruction files.
+
 ## 0.9.0
 
 - **agent-guard, experimental.** `agent_guard.py` is a new, optional program that stops Claude Code and opencode while they work, before they read or leak a secret. On Linux with bubblewrap it also hides the secrets from the commands. On macOS it only reads the text of each action, and it has not been tried on a Mac. Read [what it does not stop](README.md#what-it-does-not-stop) before you rely on it. The scanner and the action do not use it.
