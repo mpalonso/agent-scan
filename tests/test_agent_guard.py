@@ -394,9 +394,17 @@ class Hidden(Commands):
     def test_passing_through_a_shared_folder_does_not_search_it(self):
         self.put("state/folders.json", [str(self.dir)], g.DATA)
         with mock.patch.object(g, "find_secrets", return_value=[]) as search:
-            for folder in ("/", "/usr/share", "/tmp", str(self.home)):
+            for folder in (*(("C:\\", os.environ["SystemRoot"], tempfile.gettempdir()) if WINDOWS else ("/", "/usr/share", "/tmp")), str(self.home)):
                 g.Limits(folder)
         self.assertEqual({c.args[0] for c in search.call_args_list}, {self.dir})
+
+    def test_a_whole_disk_is_not_remembered(self):
+        """`check` asks from there, and looking for secrets in all of it would stop every command after that."""
+        root = os.path.abspath(os.sep)
+        g.remember_folder(root)
+        self.assertFalse((g.DATA / "state/folders.json").exists())
+        self.put("state/folders.json", [root], g.DATA)
+        self.assertHidden("cat .env")
 
     def test_link_that_leads_nowhere(self):
         os.symlink("/nowhere/x.pem", self.dir / "old.pem")
@@ -754,13 +762,14 @@ f' "$HOME" '' '\\'""")
         self.put(".claude/settings.json", "{}")
         self.put(".ssh/id_work", SECRET, self.home)
         paths = [self.dir / ".env", self.dir / ".claude", self.dir / ".claude/settings.json", self.home / ".ssh/id_work"]
-        before = [g.permissions_of(p) for p in paths]
+        look = lambda: [g.read_permissions(g.permissions_of(p)) for p in paths]  # noqa: E731
+        before = look()
         self.assertHidden("cat .env ~/.ssh/id_work")
-        self.assertNotEqual([g.permissions_of(p) for p in paths], before)
+        self.assertNotEqual(look(), before)
         self.assertEqual((self.dir / ".env").read_text(), f"KEY={SECRET}\n")  # the other programs of the user still open it
         with redirect_stdout(io.StringIO()):
             self.assertEqual(g.main(["uninstall"]), 0)
-        self.assertEqual([g.permissions_of(p) for p in paths], before)
+        self.assertEqual(look(), before)
         self.assertFalse(g.DATA.exists())
 
 

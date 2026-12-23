@@ -1060,7 +1060,7 @@ class Limits:
     def __init__(self, folder: str):
         here = project_of(folder)
         known = [Path(p) for p in read_json(DATA / "state/folders.json", []) + [os.path.expanduser(f) for f in config().get("folders", [])]]
-        projects = list(dict.fromkeys([*(p for p in (here, *original_of(here)) if not is_shared(p)), *(p for p in known if p.is_dir())]))
+        projects = list(dict.fromkeys([*(p for p in (here, *original_of(here)) if not is_shared(p)), *(p for p in known if p.is_dir() and p != p.parent)]))
         self.secrets, self.hidden = home_secrets(), []
         self.replaced = {}  # packs of git, and the copies without secrets that take their place
         self.borrowed = []  # folders with other objects of git
@@ -1686,7 +1686,7 @@ export default {
 
 def remember_folder(folder: str):
     project = project_of(folder)
-    if project != Path("/"):
+    if project != project.parent:  # the root of a disk
         remember("folders.json", str(project), 10)
 
 
