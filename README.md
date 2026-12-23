@@ -311,7 +311,7 @@ A finding can also be a false alarm, because a project can have good reasons to 
 
 `agent_guard.py` is a separate program that stops Claude Code and opencode while they work, before they read or leak a secret. It is optional, and the scanner does not need it. It never approves an action: it only adds limits to the permissions you already have.
 
-**It is experimental.** It is new, it has had little daily use, and it has not been tried on macOS or Windows. It can stop harmless commands, and there are [ways around it](#what-it-does-not-stop). Use it as one more barrier, not as the only one.
+**It is experimental.** It is new, it has had little daily use, and it has not been tried on Windows. On macOS it has only been tried on the machines of GitHub Actions. It can stop harmless commands, and there are [ways around it](#what-it-does-not-stop). Use it as one more barrier, not as the only one.
 
 ```bash
 python3 agent_guard.py install     # shows the files it will write and asks before writing them
@@ -319,7 +319,7 @@ python3 agent_guard.py check       # tries the installed guard on a made-up secr
 python3 agent_guard.py uninstall   # removes only what it added
 ```
 
-It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or later. Hiding the secrets also needs Linux and [bubblewrap](https://github.com/containers/bubblewrap) (`sudo apt install bubblewrap`). It installs in your home folder, for every project. Restart the agents afterwards.
+It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or later. Hiding the secrets also needs macOS, or Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`sudo apt install bubblewrap`). It installs in your home folder, for every project. Restart the agents afterwards.
 
 ### What it stops
 
@@ -328,16 +328,17 @@ It needs Python 3.9 or later, Claude Code 2.1.295 or later, and opencode 2 or la
 | A command that reads a file with secrets and has a way out to the network | Blocks | Blocks |
 | Changing the configuration that could turn off the guard | Blocks | Blocks |
 | Reading or changing a file with secrets | Asks | Blocks, because `--auto` would approve the question |
-| Any other command | Runs, but it cannot open the files with secrets (Linux) | The same |
+| Any other command | Runs, but it cannot open the files with secrets (Linux and macOS) | The same |
 
 The guard reads a command as a shell does, so it does not stop one that only mentions a secret: `ls -la .env`, `git commit -m "Ignore .env"`, `grep -v .env`, `tar --exclude=.env`, or the text of a note. Creating a `.env` that does not exist and reading a `.pem` that only has certificates are normal work too. `tests/guard_commands.py` lists the everyday commands that must pass and the ones that must not.
 
-On Linux, each command, each local MCP server and each formatter of opencode runs in a sandbox where these files cannot be opened, however the command is written:
+On Linux and macOS, each command, each local MCP server and each formatter of opencode runs in a sandbox where these files cannot be opened, however the command is written:
 
 - The files with secrets of the project, with the same names that the scanner uses: `.env`, `*.pem`, `credentials.json` and others.
 - The copies of those files in the git history, the index, the stash and the reflog. The repository itself does not change.
 - The usual credentials in your home folder: private SSH keys, AWS, Google Cloud, Azure, Kubernetes, GitHub, Docker, npm and others.
 - The sockets of Docker, systemd, D-Bus and tmux, because they would run a command outside the sandbox.
+- On macOS, the keychain, and the ways to ask another program for something: `launchctl`, `open`, Apple Events and the simulators of Xcode.
 
 If the guard fails or takes too long, the action is blocked.
 
@@ -347,10 +348,21 @@ If the guard fails or takes too long, the action is blocked.
 |---|---|---|
 | Linux with bubblewrap | Yes | Yes |
 | Linux without bubblewrap | Yes | **No** |
-| macOS | Yes, but never tried on a Mac | **No** |
+| macOS | Yes | Yes, see [its limits](#on-macos) |
 | Windows | Not tested | **No** |
 
 Where the secrets are not hidden, the guard only reads the text of each action. That stops mistakes, not an agent that insists: a variable, a script or base64 are enough to get around it. In our first tests, 6 of 13 ways to send `.env` got through. That is why `install` refuses to continue there unless you add `--text-only`, and `check` reports it as `LIMITED`. What this document says about the sandbox does not apply there.
+
+### On macOS
+
+The sandbox is `sandbox-exec`, which comes with macOS. Apple marks it as deprecated and does not support its use by other programs, so an update can change it without notice. If it stops working, commands do not run; they never run without protection.
+
+- `sudo`, `top` and other programs that change of user do not work, and neither does `git gc` if the history has secrets. `swift build` needs `--disable-sandbox`, because a sandbox cannot start another.
+- The simulators of Xcode, signing with a certificate of the keychain and `open` do not work.
+- Each command takes about 0.2 seconds more.
+- It was tried on macOS 15 and 26 with Apple silicon, on machines of GitHub Actions, which have System Integrity Protection turned off. It has not been tried on an everyday Mac, on Intel, or with Docker Desktop.
+
+List in [`allow`](#commands-that-need-a-secret) the commands that you need outside the sandbox.
 
 ### Commands that need a secret
 
@@ -473,7 +485,7 @@ Never move or reuse a published tag: if something is wrong, release another vers
 python3 -m unittest discover -s tests
 ```
 
-The tests that hide secrets are skipped where bubblewrap does not work, and also inside a session that agent-guard already protects. With `REQUIRE_SANDBOX=1` they fail instead, which is how the workflow runs them.
+The tests that hide secrets are skipped where the sandbox does not work, and also inside a session that agent-guard already protects. With `REQUIRE_SANDBOX=1` they fail instead, which is how the workflow runs them.
 
 Two other tests fail inside a protected session, because they need `examples/vulnerable/.env`: run them in your own terminal.
 

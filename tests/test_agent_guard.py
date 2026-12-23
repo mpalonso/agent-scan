@@ -257,7 +257,7 @@ class Masks(Base):
         copy = self.dir / ".claude/worktrees/a"
         self.put(".git", f"gitdir: {self.dir}/.git/worktrees/a\n", copy)
         secret = str(self.put(".env", SECRET))
-        args = g.sandbox(str(copy))
+        args = g.bubblewrap(g.Limits(str(copy)), str(copy))
         self.assertIn(["--ro-bind", str(self.dir / ".claude")], [args[i:i + 2] for i in range(len(args))])
         self.assertIn(secret, args)
 
@@ -266,6 +266,52 @@ class Masks(Base):
         g.DATA.mkdir()
         os.symlink(g.DATA, self.dir / ".claude/worktrees")
         self.assertNotIn(self.dir / ".claude/worktrees", g.folder_mounts(set(), [self.dir / ".claude"], [self.dir]))
+
+
+class Profile(Base):
+    """The text for sandbox-exec, which any system can write. Only macOS can tell whether it works."""
+
+    def rule(self, start):
+        """The last rule that starts like this."""
+        rules = g.seatbelt(g.Limits(str(self.dir)), str(self.dir))[-1].split("\n(")
+        return [r for r in rules if r.startswith(start)][-1]
+
+    def test_secrets_are_closed_after_everything_else(self):
+        secret = self.put(".claude/worktrees/a/.env", SECRET)
+        self.put("ca.pem", "-----BEGIN CERTIFICATE-----\nx")
+        text = g.seatbelt(g.Limits(str(self.dir)), str(self.dir))[-1]
+        last = text.split("\n(")[-1]
+        self.assertTrue(last.startswith("deny file-read-data"), last)
+        self.assertIn(f'(subpath "{secret}")', last)
+        self.assertNotIn("ca.pem", text)
+        self.assertLess(text.index(f'(subpath "{self.dir}/.claude")'), text.index(f'(subpath "{self.dir}/.claude/worktrees")'))
+        self.assertIn(f'(literal "{self.dir}")', self.rule("deny file-write-unlink"))
+
+    def test_strange_names(self):
+        self.put('a"b\\c/.env', SECRET)
+        self.assertIn(r'/a\"b\\c/.env")', self.rule("deny file-read-data"))
+
+    def test_many_paths_go_together(self):
+        names = [f"/w/{folder}/{n}.p+(m" for folder in ("a", "b/c") for n in range(300)] + ["/w/ñ.pem"]
+        for inside in (True, False):
+            with self.subTest(inside=inside):
+                filters = g.mac_paths(names, inside).split("\n  ")
+                self.assertLess(len(filters), 40)
+                self.assertIn('/w/ñ.pem")', filters[0])
+                patterns = [json.loads(f[len("(regex "):-1]) for f in filters[1:]]
+                self.assertLessEqual(max(map(len, patterns)), g.REGEX_SIZE)
+                matches = lambda path: any(g.re.search(p, path) for p in patterns)  # noqa: E731
+                self.assertTrue(all(map(matches, names[:-1])))
+                self.assertFalse(any(map(matches, ["/w/a/300.p+(m", "/w/a/1.pp(m", "/w/a", "/w/a/1.p+(mx", "/x/w/a/1.p+(m"])))
+                self.assertIs(matches("/w/a/1.p+(m/x"), inside)
+
+    def test_git_finds_copies_of_the_packs_of_now(self):
+        store = self.home / "store"
+        copies = [self.put(f"{n}.{kind}", n, store) for n in "ab" for kind in ("pack", "idx")]
+        one, both = g.clean_packs({1: copies[0], 2: copies[1]}), g.clean_packs(dict(enumerate(copies)))
+        self.assertEqual([sorted(p.name for p in Path(f[0], "pack").iterdir()) for f in (one, both)],
+                         [["a.idx", "a.pack"], ["a.idx", "a.pack", "b.idx", "b.pack"]])
+        self.assertEqual(g.clean_packs(dict(enumerate(copies))), both)
 
 
 @needs_sandbox
@@ -303,6 +349,21 @@ class Hidden(Base):
                               cwd=self.dir, env=self.env, capture_output=True, text=True)
         self.assertIn("started", done.stdout)
         self.assertNotIn(SECRET, done.stdout)
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS has these programs")
+    def test_ways_of_macos(self):
+        swap = "python3 -c \"import ctypes; ctypes.CDLL(None).renamex_np(b'../repo', b'../other', 2)\""
+        for command in ("cat .ENV", "cp -c .env x; cat x", "ditto .env x; cat x", "cat /System/Volumes/Data$PWD/.env", "cat /.vol/$(stat -f %d/%i .env)",
+                        f"mkdir ../other; {swap}; cat ../other/.env", "sandbox-exec -p '(version 1)(allow default)' cat .env",
+                        "launchctl submit -l guard.$$ -- /bin/cp $PWD/.env $PWD/x; sleep 2; launchctl remove guard.$$; cat x"):
+            with self.subTest(command):
+                self.assertHidden(command)
+
+    def test_many_secrets(self):
+        for n in range(300):
+            self.put(f"certs/{n % 20}/{n}.key", SECRET)
+        self.assertHidden("cat certs/*/*.key; mv certs/7 x; cat x/*; rm -rf certs")
+        self.assertEqual(len(list(self.dir.glob("certs/*/*.key"))), 300)
 
     def test_from_another_folder(self):
         self.put("state/folders.json", [str(self.dir)], g.DATA)
@@ -540,9 +601,14 @@ class Installation(Base):
         self.assertNotIn("env", json.loads(g.CLAUDE_FILE.read_text()))
         self.assertIn("const SHELL = null", g.PLUGIN_FILE.read_text())
 
-    def test_macos_cannot_hide_secrets(self):
+    def test_other_systems_cannot_hide_secrets(self):
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertIn("Linux or macOS", g.hides_secrets())
+
+    @unittest.skipIf(sys.platform == "darwin", "it is there")
+    def test_macos_without_its_sandbox_cannot_hide_secrets(self):
         with mock.patch.object(sys, "platform", "darwin"):
-            self.assertIn("Linux", g.hides_secrets())
+            self.assertIn("sandbox-exec", g.hides_secrets())
 
     def test_old_versions_and_other_prefixes_are_refused(self):
         self.assertEqual(self.install("--yes", version=(2, 1, 294))[0], 2)

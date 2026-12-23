@@ -5,8 +5,8 @@ It works in two layers:
 
 1. It reads each action before it runs, and blocks it or asks. An agent can get around this layer by writing
    the command in another way.
-2. On Linux, it also runs each command in a sandbox (bubblewrap) where the files with secrets cannot be opened,
-   including their copies in the git history. The way the command is written does not matter there.
+2. It also runs each command in a sandbox (bubblewrap on Linux, sandbox-exec on macOS) where the files with secrets
+   cannot be opened, including their copies in the git history. The way the command is written does not matter there.
 
 It only adds limits: it never approves an action, so the permissions of the agent still apply.
 """
@@ -50,14 +50,17 @@ NOT_SENSITIVE = ["*.example", "*.sample", "*.template", "*.dist", "*.pub.pem"]
 HOME_SECRETS = [".ssh/*", ".aws/credentials", ".aws/sso/cache", ".azure", ".config/gcloud", ".config/gh/hosts.yml", ".kube/config",
                 ".docker/config.json", ".netrc", ".pgpass", ".pypirc", ".git-credentials", ".config/git/credentials", ".npmrc",
                 ".gnupg/private-keys-v1.d", ".password-store", ".cargo/credentials.toml", ".claude/.credentials.json",
-                ".local/share/opencode/auth.json", ".codex/auth.json"]
+                ".local/share/opencode/auth.json", ".codex/auth.json", "Library/Keychains"]
 SSH_PUBLIC = ["config", "known_hosts*", "authorized_keys*", "*.pub"]
 NPM_TOKEN = re.compile(r"(?i)_auth|_password")  # an .npmrc without them only has settings, and npm fails if it cannot read it
 SKIPPED_FOLDERS = {".git", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".tox", ".cache"}
-SYSTEM_FOLDERS = ("/usr", "/etc", "/var", "/opt", "/proc", "/sys", "/dev", "/run", "/nix", "/lib", "/bin")
+SYSTEM_FOLDERS = ("/usr", "/etc", "/var", "/opt", "/proc", "/sys", "/dev", "/run", "/nix", "/lib", "/bin",
+                  "/private/etc", "/System", "/Library", "/Applications")
 # Services that would run a command, or hand over a credential, outside the sandbox
 SOCKETS = ["/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "{run}/docker.sock", "{run}/podman",
-           "{run}/bus", "{run}/systemd", "{run}/keyring", "/tmp/tmux-{uid}"]
+           "{run}/bus", "{run}/systemd", "{run}/keyring", "/tmp/tmux-{uid}", "{home}/.docker/*/docker.sock", "{home}/.orbstack/run/docker.sock",
+           "{home}/.colima/*/docker.sock", "{home}/.lima/*/sock/*.sock", "{home}/Library/Containers/com.docker.docker/Data/*.sock",
+           "{temp}/podman/*.sock"]
 
 
 def is_secret(path: str) -> bool:
@@ -70,7 +73,7 @@ def is_secret(path: str) -> bool:
         return True
     if "/.ssh/" in "/" + path:
         return not any(fnmatch.fnmatch(name, p) for p in SSH_PUBLIC)
-    return any(("/" + path + "/").find("/" + place + "/") >= 0 for place in HOME_SECRETS if "/" in place and "*" not in place)
+    return any(("/" + path + "/").find("/" + place.lower() + "/") >= 0 for place in HOME_SECRETS if "/" in place and "*" not in place)
 
 
 def is_public(path: str) -> bool:
@@ -724,7 +727,8 @@ def original_of(project: Path) -> list:
 
 def is_shared(folder: Path) -> bool:
     """Whether a command only passes through this folder: it belongs to the system or contains many projects."""
-    return folder in (Path("/"), Path("/tmp"), HOME, *HOME.parents) or str(folder).startswith(SYSTEM_FOLDERS)
+    temporary = Path(os.path.realpath(tempfile.gettempdir()))
+    return folder in (Path("/"), Path("/tmp"), Path("/private/tmp"), temporary, HOME, *HOME.parents) or str(folder).startswith(SYSTEM_FOLDERS)
 
 
 class History:
@@ -899,39 +903,132 @@ def folder_mounts(fixed: set, locked: list, projects: list) -> dict:
     return dict(sorted({**dict.fromkeys(fixed - inside_locked, "--bind"), **limits}.items(), key=lambda item: str(item[0])))
 
 
-def sandbox(folder: str) -> list:
-    """Arguments of bwrap that hide the secrets. The rest of the machine stays as it is."""
-    here = project_of(folder)
-    known = [Path(p) for p in read_json(DATA / "state/folders.json", []) + [os.path.expanduser(f) for f in config().get("folders", [])]]
-    projects = list(dict.fromkeys([*(p for p in (here, *original_of(here)) if not is_shared(p)), *(p for p in known if p.is_dir())]))
-    secret_files, hidden, replaced, borrowed = home_secrets(), [], {}, []
-    for project in projects:
-        secret_files += find_secrets(project)
-        more, copies, names = History(project).mounts() if os.path.lexists(project / ".git") else ([], {}, None)
-        hidden += map(str, more)
-        replaced.update(copies)
-        borrowed += [str(names)] if names else []
-    places = {"run": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "uid": os.getuid()}
-    hidden += [os.path.realpath(p) for p in (s.format(**places) for s in SOCKETS) if os.path.exists(p)]
-    locked = own_files(projects)
+class Limits:
+    """What a command cannot do: open the files with secrets, or change what protects them."""
 
-    # A folder that contains something protected cannot be renamed if it is a mount itself. Otherwise `mv ~/.config x`
-    # would take the files out of their place
-    fixed = {p for path in [*secret_files, *hidden, *map(str, locked)] for p in Path(path).parents if HOME in p.parents} | set(projects)
-    args = ["bwrap", "--unshare-user", "--dev-bind", "/", "/"]
-    for path, how in folder_mounts(fixed, locked, projects).items():
-        args += [how, str(path), str(path)]
-    for path in dict.fromkeys(secret_files + hidden):  # none can be opened: reading fails instead of returning nothing
-        cover = mask(path) if path in secret_files and os.path.isfile(path) else "/dev/null"
-        args += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", cover, path]
-    for path, copy in replaced.items():
-        args += ["--ro-bind", str(copy), str(path)]
-    if borrowed:
+    def __init__(self, folder: str):
+        here = project_of(folder)
+        known = [Path(p) for p in read_json(DATA / "state/folders.json", []) + [os.path.expanduser(f) for f in config().get("folders", [])]]
+        projects = list(dict.fromkeys([*(p for p in (here, *original_of(here)) if not is_shared(p)), *(p for p in known if p.is_dir())]))
+        self.secrets, self.hidden = home_secrets(), []
+        self.replaced = {}  # packs of git, and the copies without secrets that take their place
+        self.borrowed = []  # folders with other objects of git
+        for project in projects:
+            self.secrets += find_secrets(project)
+            more, copies, names = History(project).mounts() if os.path.lexists(project / ".git") else ([], {}, None)
+            self.hidden += map(str, more)
+            self.replaced.update(copies)
+            self.borrowed += [str(names)] if names else []
+        places = {"run": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "uid": os.getuid(), "home": glob.escape(str(HOME)),
+                  "temp": glob.escape(tempfile.gettempdir())}
+        self.sockets = list(dict.fromkeys(os.path.realpath(p) for s in SOCKETS for p in glob.glob(s.format(**places)) if os.path.exists(p)))
+        self.hidden += self.sockets
+        locked = own_files(projects)
+        # A folder that contains something protected cannot be renamed. Otherwise `mv ~/.config x` would take the files out of their place
+        fixed = {p for path in [*self.secrets, *self.hidden, *map(str, locked)] for p in Path(path).parents if HOME in p.parents} | set(projects)
+        self.folders = folder_mounts(fixed, locked, projects)
+
+    def borrow(self, *folders) -> dict:
+        """The variable that tells git where to look for other objects."""
         before = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        args += ["--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", os.pathsep.join([*([before] if before else []), *borrowed])]
-    for name, value in git_settings().items():
+        found = [*([before] if before else []), *self.borrowed, *folders]
+        return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(found)} if found[bool(before):] else {}
+
+
+def sandbox(folder: str) -> list:
+    """What goes before a command to run it with the secrets hidden. The rest of the machine stays as it is."""
+    return (seatbelt if sys.platform == "darwin" else bubblewrap)(Limits(folder), folder)
+
+
+def bubblewrap(limits: Limits, folder: str) -> list:
+    args = ["bwrap", "--unshare-user", "--dev-bind", "/", "/"]
+    for path, how in limits.folders.items():
+        args += [how, str(path), str(path)]
+    for path in dict.fromkeys(limits.secrets + limits.hidden):  # none can be opened: reading fails instead of returning nothing
+        cover = mask(path) if path in limits.secrets and os.path.isfile(path) else "/dev/null"
+        args += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", cover, path]
+    for path, copy in limits.replaced.items():
+        args += ["--ro-bind", str(copy), str(path)]
+    for name, value in {**limits.borrow(), **git_settings()}.items():
         args += ["--setenv", name, value]
     return [*args, "--chdir", folder, "--"]
+
+
+# Ways to ask a program outside the sandbox of macOS to do something: Apple Events, launchd, `open` and the memory of another process
+MAC_ORDERS = "appleevent-send job-creation lsopen mach-priv-task-port"
+# The services that hand over what the keychain has, and the one that starts programs in a simulator
+MAC_SERVICES = ["com.apple.SecurityServer", "com.apple.securityd", "com.apple.securityd.xpc", "com.apple.securityd.general",
+                "com.apple.CoreSimulator.CoreSimulatorService"]
+MAC_CHANGES = "file-write* file-write-unlink file-write-create"
+FEW_PATHS = 50
+REGEX_SIZE = 900
+
+
+def mac_text(value) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def mac_paths(paths, inside: bool) -> str:
+    """Filters for these paths. `inside`: and what they contain. macOS needs seconds to read thousands of filters, so when there
+    are many, those that follow each other go together in a regular expression."""
+    paths, kind = sorted(set(map(str, paths))), "subpath" if inside else "literal"
+    together = [p for p in paths if len(paths) > FEW_PATHS and p.isascii() and p.isprintable()]
+    found, group = [f"({kind} {mac_text(p)})" for p in sorted({*paths} - {*together})], []
+
+    def pattern(group: list) -> str:
+        shared = os.path.commonpath([os.path.dirname(p) for p in group]).rstrip("/") + "/"
+        names = "|".join(mac_escape(p[len(shared):]) for p in group)
+        return mac_text(f"^{mac_escape(shared)}({names}){'(/.*)?' if inside else ''}$")
+
+    for path in together:
+        if group and len(pattern([*group, path])) > REGEX_SIZE:
+            found.append(f"(regex {pattern(group)})")
+            group = []
+        group.append(path)
+    if group:
+        found.append(f"(regex {pattern(group)})")
+    return "\n  ".join(found)
+
+
+def mac_escape(text: str) -> str:
+    return re.sub(r"([.*+?^$()\[\]{}|\\])", r"\\\1", text)
+
+
+def seatbelt(limits: Limits, folder: str) -> list:
+    """The same limits for sandbox-exec. The last rule that matches wins."""
+    rules = ["(version 1)", "(allow default)", f"(deny {MAC_ORDERS})", "(allow mach-priv-task-port (target same-sandbox))",
+             "(deny mach-lookup " + " ".join(f"(global-name {mac_text(s)})" for s in MAC_SERVICES) + ")"]
+    for path, how in limits.folders.items():
+        if how == "--ro-bind":
+            rules.append(f"(deny {MAC_CHANGES} (subpath {mac_text(path)}))")
+        elif any(limits.folders.get(p) == "--ro-bind" for p in path.parents):
+            rules.append(f"(allow {MAC_CHANGES} (subpath {mac_text(path)}))")
+    if limits.folders:
+        rules.append(f"(deny file-write-unlink\n  {mac_paths(limits.folders, inside=False)})")
+    if limits.sockets:
+        rules.append(f"(deny network-outbound\n  {mac_paths(limits.sockets, inside=True)})")
+    closed = [*limits.secrets, *limits.hidden, *limits.replaced]
+    if closed:
+        rules.append(f"(deny file-read-data file-read-xattr file-link {MAC_CHANGES}\n  {mac_paths(closed, inside=True)})")
+    env = {**limits.borrow(*clean_packs(limits.replaced)), **git_settings()}
+    return ["/usr/bin/env", *(f"{k}={v}" for k, v in env.items()), "/usr/bin/sandbox-exec", "-p", "\n".join(rules)]
+
+
+def clean_packs(replaced: dict) -> list:
+    """macOS cannot put a file over another, so git finds the copies of its packs in other folders of objects. Each folder has only
+    the copies of now: an old one could contain what became a secret later."""
+    stores = {}
+    for copy in replaced.values():
+        stores.setdefault(copy.parent, []).append(copy)
+    folders = []
+    for store, copies in stores.items():
+        folder = store / ("packs-" + digest("".join(sorted(c.name for c in copies)))[:16])
+        (folder / "pack").mkdir(parents=True, exist_ok=True)
+        for copy in sorted(copies, reverse=True):  # the .pack before its .idx, which is what git looks for
+            with contextlib.suppress(FileExistsError):
+                os.link(copy, folder / "pack" / copy.name)
+        folders.append(str(folder))
+    return folders
 
 
 def original_command(text: str) -> str:
@@ -1050,18 +1147,25 @@ def answer_opencode(call: dict) -> dict:
 
 def hides_secrets() -> str:
     """Why this machine cannot hide the secrets from a command, or an empty text if it can."""
-    if not sys.platform.startswith("linux"):
-        return "hiding files needs Linux"
-    if not shutil.which("bwrap"):
+    mac = sys.platform == "darwin"
+    if not (mac or sys.platform.startswith("linux")):
+        return "hiding files needs Linux or macOS"
+    if not mac and not shutil.which("bwrap"):
         return "bubblewrap is not installed (on Debian and Ubuntu: `sudo apt install bubblewrap`)"
     with tempfile.NamedTemporaryFile("w") as f:
         f.write("visible")
         f.flush()
-        done = subprocess.run(["bwrap", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", "/dev/null", f.name, "--", "cat", f.name],
-                              capture_output=True, text=True)
-    if done.returncode == 0:
-        return "bubblewrap does not hide files here"
-    return "" if "bwrap:" not in done.stderr else done.stderr.strip()
+        rule = f"(version 1)(allow default)(deny file-read-data (literal {mac_text(os.path.realpath(f.name))}))"
+        command = (["/usr/bin/sandbox-exec", "-p", rule] if mac
+                   else ["bwrap", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", "/dev/null", f.name, "--"])
+        try:
+            done = subprocess.run([*command, "cat", f.name], capture_output=True, text=True)
+        except OSError as err:
+            return str(err)
+    name = "sandbox-exec" if mac else "bubblewrap"
+    if done.returncode == 0 or "visible" in done.stdout:
+        return f"{name} does not hide files here"
+    return done.stderr.strip() if re.search(r"^(bwrap|sandbox-exec):", done.stderr, re.M) else ""
 
 
 def claude_settings(data: dict, hide: bool) -> dict:
