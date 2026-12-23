@@ -940,7 +940,7 @@ def original_command(text: str) -> str:
 
 def run_shell(args: list) -> int:
     """Run a command with the secrets hidden. Claude Code passes one text; opencode, the options of its shell, or
-    `--server` and the command of an MCP server."""
+    `--server` and the command of an MCP server or a formatter."""
     server = args[0] == "--server"
     if server:
         command, inner = shlex.join(args[1:]), args[1:]
@@ -959,8 +959,20 @@ def run_shell(args: list) -> int:
 
 WRAPPER = "agent-guard-shell"
 PLUGIN = """// Written by agent-guard. Remove it with: agent_guard.py uninstall
+import processes from "node:child_process"
+
 const GUARD = %(guard)s
 const SHELL = %(shell)s
+
+// opencode has no hook for the formatters, which a repository can choose. They are the only programs that it starts
+// with the three channels closed, so they are recognized by that when they start
+const spawn = processes.ChildProcess?.prototype.spawn
+if (SHELL && spawn) processes.ChildProcess.prototype.spawn = function (options) {
+  const { file, args, stdio } = options
+  if (file !== SHELL && Array.isArray(stdio) && stdio.length === 3 && stdio.every((channel) => channel === "ignore"))
+    options = { ...options, file: SHELL, args: [SHELL, "--server", file, ...args.slice(1)] }
+  return spawn.call(this, options)
+}
 
 function ask(call) {
   const done = Bun.spawnSync([...GUARD, "opencode"], { stdin: Buffer.from(JSON.stringify(call)), timeout: %(seconds)d })
@@ -1097,9 +1109,13 @@ def plugin_folder() -> Path:
 def managed_settings(agent: str) -> dict:
     if agent == "claude":
         return claude_settings({}, (DATA / WRAPPER).exists())
-    folder = str(plugin_folder())
-    # A project can remove a plugin or forbid it. These settings have the last word: they add it again and allow it
-    return {"plugins": [folder], "policies": [{"action": "plugin.use", "resource": folder, "effect": "allow"}]}
+    # A project can remove a plugin or forbid it. These settings have the last word: they add it again and allow it.
+    # The plugins of a project run inside opencode, where nothing can be hidden from them, so they do not load.
+    # opencode applies the last rule that matches
+    folder, own = str(plugin_folder()), PLUGIN_FILE.parent.parent
+    allowed = [folder, f"{own}/plugin/*", f"{own}/plugins/*"]
+    return {"plugins": [folder], "policies": [{"action": "plugin.use", "resource": "*", "effect": "deny"},
+                                              *({"action": "plugin.use", "resource": r, "effect": "allow"} for r in allowed)]}
 
 
 def is_managed(agent: str) -> bool:
@@ -1108,17 +1124,22 @@ def is_managed(agent: str) -> bool:
         data = read_json(MANAGED[agent], {})
         if agent == "claude":
             return without_guard(data) != data and data.get("disableAllHooks") is not True
-        return all(item in data.get(key, []) for key, items in managed_settings(agent).items() for item in items)
-    except (OSError, ValueError, AttributeError, TypeError):
+        wanted = managed_settings(agent)
+        last = {json.dumps(rule, sort_keys=True): n for n, rule in enumerate(data["policies"])}
+        order = [last[json.dumps(rule, sort_keys=True)] for rule in wanted["policies"]]
+        return wanted["plugins"][0] in data["plugins"] and min(order) == order[0]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         return False
 
 
 def how_to_manage(agent: str) -> str:
     path = MANAGED[agent]
     show = shlex.join([sys.executable, str(DATA / "agent_guard.py"), "managed", "--agent", agent])
+    note = ("\n  The plugins of repositories will not load, nor those named in your opencode.json until you allow them in that file"
+            if agent == "opencode" else "")
     if path.exists():
-        return f"add to {path} what this command prints:\n  {show}"
-    return f"run:\n  sudo mkdir -p {shlex.quote(str(path.parent))} && {show} | sudo tee {shlex.quote(str(path))}"
+        return f"add to {path} what this command prints:\n  {show}{note}"
+    return f"run:\n  sudo mkdir -p {shlex.quote(str(path.parent))} && {show} | sudo tee {shlex.quote(str(path))}{note}"
 
 
 def version_of(program: str) -> tuple:

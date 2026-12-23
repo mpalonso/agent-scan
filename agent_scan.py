@@ -1994,7 +1994,7 @@ def oc_check_code(report: Report, path: Path, base: Path, name: str):
     """Plugins and custom tools that opencode loads from a folder on its own."""
     for sub, what in (("plugin", "plugin"), ("plugins", "plugin"), ("tool", "custom tool"), ("tools", "custom tool")):
         for f in sorted((path / sub).rglob("*")):
-            if f.suffix not in (".js", ".ts", ".mjs", ".cjs", ".mts") or "node_modules" in f.parts:
+            if f.suffix not in (".js", ".ts", ".mjs", ".cjs", ".mts", ".jsx", ".tsx") or "node_modules" in f.parts:
                 continue
             rel = f"{name}/{f.relative_to(path).as_posix()}"
             text = read_text(f, base)

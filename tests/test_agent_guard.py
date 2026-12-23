@@ -456,11 +456,40 @@ class Installation(Base):
         self.assertNotIn("sudo", self.install()[1])
         folder = g.plugin_folder()
         self.assertEqual((folder / "index.js").read_text(), g.PLUGIN_FILE.read_text())
-        self.assertEqual(json.loads(g.MANAGED["opencode"].read_text()),
-                         {"plugins": [str(folder)], "policies": [{"action": "plugin.use", "resource": str(folder), "effect": "allow"}]})
+        own = self.home / ".config/opencode"
+        rules = [("*", "deny"), (str(folder), "allow"), (f"{own}/plugin/*", "allow"), (f"{own}/plugins/*", "allow")]
+        policies = [{"action": "plugin.use", "resource": where, "effect": effect} for where, effect in rules]
+        self.assertEqual(json.loads(g.MANAGED["opencode"].read_text()), {"plugins": [str(folder)], "policies": policies})
+        other = {"action": "plugin.use", "resource": "my-plugin", "effect": "allow"}
+        for changed, good in (([*policies, other], True), ([policies[1], *policies], True), (policies[1:], False),
+                              ([*policies[1:], policies[0]], False), ([*policies, policies[0]], False)):
+            with self.subTest(changed=changed):
+                self.put(g.MANAGED["opencode"], {"plugins": [str(folder)], "policies": changed})
+                self.assertIs(g.is_managed("opencode"), good)
         with redirect_stdout(io.StringIO()) as out:
             g.main(["uninstall"])
         self.assertIn(str(g.MANAGED["claude"]), out.getvalue())
+
+    @unittest.skipUnless(shutil.which("node") or shutil.which("opencode"), "nothing here runs JavaScript")
+    def test_formatters_start_in_the_sandbox(self):
+        """opencode starts a formatter with the three channels closed, and nothing else that way."""
+        self.install()
+        wrapper = self.put("wrapper", '#!/bin/sh\necho "wrapped $*" > "$OUT"\n')
+        wrapper.chmod(0o755)
+        text = g.PLUGIN % {"guard": "[]", "shell": json.dumps(str(wrapper)), "seconds": 1, "id": "x"}
+        self.put("one.mjs", text)
+        self.put("two.mjs", text)  # opencode can load the plugin twice
+        self.put("run.mjs", """import "./one.mjs"; import "./two.mjs"; import { spawn } from "node:child_process"
+            const wait = (p) => new Promise((done) => p.on("close", done))
+            const run = (out, stdio) => wait(spawn("sh", ["-c", 'echo "plain $1" > "$OUT"', "sh", "a b"], { stdio, env: { ...process.env, OUT: out } }))
+            await run("formatter", ["ignore", "ignore", "ignore"])
+            await run("command", ["ignore", "pipe", "pipe"])
+            await run("daemon", "ignore")\n""")
+        program = [shutil.which("node") or shutil.which("opencode"), "run.mjs"]
+        done = subprocess.run(program, cwd=self.dir, env={**self.env, "BUN_BE_BUN": "1"}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual({n: (self.dir / n).read_text() for n in ("formatter", "command", "daemon")},
+                         {"formatter": 'wrapped --server sh -c echo "plain $1" > "$OUT" sh a b\n', "command": "plain a b\n", "daemon": "plain a b\n"})
 
     def test_managed_settings_that_do_not_protect(self):
         self.install()
