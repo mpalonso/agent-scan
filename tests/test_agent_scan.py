@@ -67,9 +67,9 @@ class Nist(Base):
         source = (ROOT / "agent_scan.py").read_text(encoding="utf-8")
         used = set(re.findall(r'"([A-Z]{2,3}-\d{3})", ', source)) | set(re.findall(r'"([A-Z]{2,3}-\d{3})":', source))
         self.assertEqual(used, set(a.NIST))
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        page = (ROOT / "docs/rules.md").read_text(encoding="utf-8")
         table = {c: set(re.findall(r"`([^`]+)`", rules)) for c, rules in
-                 re.findall(r"^\| ([A-Z]{2}-\d+(?:\(\d+\))?) \| [^|]+ \| ([^|]+) \|$", readme, re.M)}
+                 re.findall(r"^\| ([A-Z]{2}-\d+(?:\(\d+\))?) \| [^|]+ \| ([^|]+) \|$", page, re.M)}
         expected = {}
         for rule, controls in a.NIST.items():
             for c in controls:
@@ -88,8 +88,25 @@ class Nist(Base):
 class Version(unittest.TestCase):
     def test_the_documentation_has_the_current_version(self):
         self.assertEqual(re.search(r"^## (.+)$", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M).group(1), a.VERSION)
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertEqual(set(re.findall(r"\bv(\d+\.\d+\.\d+)\b", readme)), {a.VERSION})
+        for name in ("README.md", "docs/github-actions.md", "docs/development.md"):
+            with self.subTest(name):
+                self.assertEqual(set(re.findall(r"\bv(\d+\.\d+\.\d+)\b", (ROOT / name).read_text(encoding="utf-8"))), {a.VERSION})
+
+
+class Documentation(unittest.TestCase):
+    def test_the_links_between_pages_work(self):
+        def anchors(page):
+            text = re.sub(r"^```.*?^```", "", page.read_text(encoding="utf-8"), flags=re.M | re.S)
+            return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", text, re.M)}
+
+        for page in (ROOT / "README.md", ROOT / "CHANGELOG.md", *sorted((ROOT / "docs").glob("*.md"))):
+            for link in re.findall(r"\]\((?!https?:)([^)\s]+)\)", page.read_text(encoding="utf-8")):
+                with self.subTest(page=page.name, link=link):
+                    path, _, anchor = link.partition("#")
+                    target = page.parent / path if path else page
+                    self.assertTrue(target.exists())
+                    if anchor:
+                        self.assertIn(anchor, anchors(target))
 
 
 class Bash(unittest.TestCase):
