@@ -383,7 +383,7 @@ The guard asks (Claude Code) or blocks (opencode) when it sees one of them in th
 - In Claude Code, commands run only in Git Bash. The guard turns off its PowerShell tool, because nothing can be put before those commands. opencode keeps PowerShell.
 - A command can delete or move a file with secrets, although it cannot open it.
 - `git gc` fails if the history has secrets.
-- Each command takes between 0.1 and 0.3 seconds more, and about 0.7 seconds with 2000 files with secrets.
+- Each command takes between 0.1 and 0.3 seconds more, and more than 1 second with 2000 files with secrets.
 - It was tried on Windows Server 2022 and 2025. It has not been tried on Windows 10 or 11.
 
 ### Commands that need a secret
